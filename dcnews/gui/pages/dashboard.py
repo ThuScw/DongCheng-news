@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QDialog,
 
 from ... import config, db
 from ..app import export_report
-from ..models import NewsTableModel, PillDelegate
+from ..models import NewsTableModel
 from ..widgets import (Card, PageHeader, SectionTitle, StatsStrip, StatusPill,
                        TrendChart, format_count)
 
@@ -162,7 +162,7 @@ class DashboardPage(QWidget):
         self._model = NewsTableModel()
         self._table = QTableView()
         self._table.setModel(self._model)
-        self._table.setColumnHidden(5, True)
+        self._table.setColumnHidden(4, True)
         self._table.setShowGrid(False)
         self._table.setFocusPolicy(Qt.NoFocus)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -171,18 +171,15 @@ class DashboardPage(QWidget):
         self._table.setWordWrap(False)
         self._table.verticalHeader().setVisible(False)
         self._table.verticalHeader().setDefaultSectionSize(40)
-        self._table.setItemDelegateForColumn(3, PillDelegate())
         hh = self._table.horizontalHeader()
         hh.setHighlightSections(False)
         hh.setSectionResizeMode(0, QHeaderView.Fixed)
         hh.setSectionResizeMode(1, QHeaderView.Fixed)
         hh.setSectionResizeMode(2, QHeaderView.Stretch)
         hh.setSectionResizeMode(3, QHeaderView.Fixed)
-        hh.setSectionResizeMode(4, QHeaderView.Fixed)
         self._table.setColumnWidth(0, 110)
         self._table.setColumnWidth(1, 130)
         self._table.setColumnWidth(3, 96)
-        self._table.setColumnWidth(4, 96)
         self._table.setMinimumHeight(4 * 40 + 40)
         self._table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         card.body.addWidget(self._table, 1)

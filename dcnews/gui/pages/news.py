@@ -3,7 +3,7 @@
 import logging
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import QDate, QEvent, QTimer, Qt, QUrl
+from PySide6.QtCore import QDate, QEvent, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QFrame,
                                QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QFrame,
 
 from ... import db
 from ..app import export_report
-from ..models import LEVEL_META, LLM_STATUS, NewsTableModel, PillDelegate
+from ..models import LLM_STATUS, NewsTableModel, PillDelegate
 from ..widgets import (Badge, Card, Divider, EmptyState, PageHeader,
                        SectionTitle)
 
@@ -29,15 +29,9 @@ DATE_RANGES = [
     ("自定义日期", "custom"),
 ]
 
-LEVELS = [
-    ("全部级别", None),
-    ("T1 强匹配", 1),
-    ("T2 地标", 2),
-    ("T3 街道", 3),
-]
-
-
 class NewsPage(QWidget):
+    llm_review_requested = Signal()
+
     def __init__(self, ctx, parent=None):
         super().__init__(parent)
         self.setObjectName("PageBody")
@@ -57,16 +51,27 @@ class NewsPage(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(16)
 
-        header = PageHeader("新闻库", "按关键词、日期、媒体与级别检索入库新闻")
+        header = PageHeader("新闻库", "按关键词、日期和媒体检索入库新闻")
         self._count_label = QLabel("")
         self._count_label.setObjectName("Muted")
         header.add_action(self._count_label)
+        self._review_button = QPushButton("LLM校验")
+        self._review_button.setObjectName("Secondary")
+        self._review_button.setToolTip("校验整个新闻库中尚未校验的稿件，包括当前筛选之外的稿件")
+        self._review_button.clicked.connect(self.llm_review_requested.emit)
+        header.add_action(self._review_button)
         export = QPushButton("导出筛选结果")
         export.setObjectName("Secondary")
         export.clicked.connect(lambda: export_report(self.ctx, self, self._filters()))
         header.add_action(export)
         lay.addWidget(header)
 
+        self._review_status = QLabel()
+        self._review_status.setObjectName("Muted")
+        self._review_status.setTextFormat(Qt.PlainText)
+        self._review_status.setWordWrap(True)
+        self._review_status.hide()
+        lay.addWidget(self._review_status)
         lay.addWidget(self._build_filter_card())
 
         split = QSplitter(Qt.Horizontal)
@@ -97,11 +102,6 @@ class NewsPage(QWidget):
         self._media_combo = QComboBox()
         self._media_combo.setMinimumWidth(140)
         row.addWidget(self._media_combo)
-
-        self._level_combo = QComboBox()
-        for label, value in LEVELS:
-            self._level_combo.addItem(label, value)
-        row.addWidget(self._level_combo)
 
         show_all = QPushButton("显示全部")
         show_all.setObjectName("Primary")
@@ -145,8 +145,7 @@ class NewsPage(QWidget):
         table.setAlternatingRowColors(False)
         table.verticalHeader().setVisible(False)
         table.verticalHeader().setDefaultSectionSize(40)
-        table.setItemDelegateForColumn(3, PillDelegate())
-        table.setItemDelegateForColumn(5, PillDelegate())
+        table.setItemDelegateForColumn(4, PillDelegate())
         hh = table.horizontalHeader()
         hh.setHighlightSections(False)
         hh.setSectionResizeMode(0, QHeaderView.Fixed)
@@ -154,12 +153,10 @@ class NewsPage(QWidget):
         hh.setSectionResizeMode(2, QHeaderView.Stretch)
         hh.setSectionResizeMode(3, QHeaderView.Fixed)
         hh.setSectionResizeMode(4, QHeaderView.Fixed)
-        hh.setSectionResizeMode(5, QHeaderView.Fixed)
         table.setColumnWidth(0, 110)
         table.setColumnWidth(1, 94)
         table.setColumnWidth(3, 70)
-        table.setColumnWidth(4, 70)
-        table.setColumnWidth(5, 90)
+        table.setColumnWidth(4, 90)
         self._table = table
         table.installEventFilter(self)
         card.body.addWidget(table, 1)
@@ -184,10 +181,8 @@ class NewsPage(QWidget):
 
     def eventFilter(self, watched, event):
         if watched is self._table and event.type() == QEvent.Resize:
-            # 窄窗口优先保留标题和校验状态，分类与级别仍可在详情中查看。
-            width = event.size().width()
-            self._table.setColumnHidden(4, width < 570)
-            self._table.setColumnHidden(3, width < 490)
+            # 窄窗口优先保留标题和校验状态，分类仍可在详情中查看。
+            self._table.setColumnHidden(3, event.size().width() < 490)
         return super().eventFilter(watched, event)
 
     def _build_detail_card(self):
@@ -223,10 +218,8 @@ class NewsPage(QWidget):
 
         badge_row = QHBoxLayout()
         badge_row.setSpacing(8)
-        self._d_level = Badge("未分级", "gray")
         self._d_category = Badge("综合", "gray")
         self._d_screening = Badge("LLM 未校验", "gray")
-        badge_row.addWidget(self._d_level)
         badge_row.addWidget(self._d_category)
         badge_row.addWidget(self._d_screening)
         badge_row.addStretch(1)
@@ -285,7 +278,6 @@ class NewsPage(QWidget):
         self._date_start.dateChanged.connect(self._on_filter_changed)
         self._date_end.dateChanged.connect(self._on_filter_changed)
         self._media_combo.currentIndexChanged.connect(self._on_filter_changed)
-        self._level_combo.currentIndexChanged.connect(self._on_filter_changed)
         self._prev.clicked.connect(lambda: self._go_page(-1))
         self._next.clicked.connect(lambda: self._go_page(1))
         self._table.selectionModel().currentRowChanged.connect(
@@ -302,6 +294,11 @@ class NewsPage(QWidget):
     def refresh_history(self):
         self._refresh_media()
         self.reload(preserve_selection=True)
+
+    def set_review_status(self, text, *, running=False):
+        self._review_button.setEnabled(not running)
+        self._review_status.setText(text)
+        self._review_status.setVisible(bool(text))
 
     def _refresh_media(self):
         try:
@@ -344,7 +341,6 @@ class NewsPage(QWidget):
             "date_from": date_from,
             "date_to": date_to,
             "media": self._media_combo.currentData(),
-            "level": self._level_combo.currentData(),
         }
 
     def reload(self, *, preserve_selection=False):
@@ -392,7 +388,7 @@ class NewsPage(QWidget):
 
     def _reset_filters(self):
         self._debounce.stop()
-        combos = (self._date_combo, self._media_combo, self._level_combo)
+        combos = (self._date_combo, self._media_combo)
         for widget in (self._search, *combos):
             widget.blockSignals(True)
         self._search.clear()
@@ -406,13 +402,12 @@ class NewsPage(QWidget):
         """从概览进入指定发布日期，清除会缩小当日范围的其他筛选。"""
         date = QDate.fromString(day, Qt.ISODate)
         self._debounce.stop()
-        controls = (self._search, self._media_combo, self._level_combo,
+        controls = (self._search, self._media_combo,
                     self._date_combo, self._date_start, self._date_end)
         for widget in controls:
             widget.blockSignals(True)
         self._search.clear()
         self._media_combo.setCurrentIndex(0)
-        self._level_combo.setCurrentIndex(0)
         self._date_start.setDate(date)
         self._date_end.setMinimumDate(date)
         self._date_end.setDate(date)
@@ -447,17 +442,10 @@ class NewsPage(QWidget):
             stamp = f"发布日期未知 · 抓取日期 {fetched}"
         self._d_meta.setText(f"{media} · {stamp}")
 
-        level = int(row.get("match_level") or 0)
-        meta = LEVEL_META.get(level)
-        if meta:
-            self._d_level.setText(meta[0])
-            self._d_level.set_tone(meta[1])
-        else:
-            self._d_level.setText("未分级")
-            self._d_level.set_tone("gray")
         self._d_category.setText(row.get("category") or "综合")
         label, tone = LLM_STATUS[row.get("llm_decision")]
-        self._d_screening.setText(f"LLM {label}")
+        evidence = "（仅标题）" if row.get("llm_title_only") else ""
+        self._d_screening.setText(f"LLM {label}{evidence}")
         self._d_screening.set_tone(tone)
 
         self._d_units.setText(row.get("units") or "—")

@@ -8,18 +8,12 @@ from . import theme
 
 PILL_ROLE = Qt.UserRole + 100
 
-LEVEL_META = {
-    1: ("强匹配", "red", "T1：出现“东城区/北京东城”等强匹配词"),
-    2: ("地标", "gold", "T2：王府井、雍和宫等东城独有地标"),
-    3: ("街道", "green", "T3：街道全称/简称叠加北京语境"),
-}
-
 SOURCE_KIND = {"search": "检索", "list": "列表", "epaper": "电子报"}
 LLM_STATUS = {None: ("未校验", "gray"), 1: ("已通过", "green"), 0: ("未通过", "danger")}
 
 
 class NewsTableModel(QAbstractTableModel):
-    HEADERS = ["日期", "媒体", "标题", "级别", "分类", "LLM 校验"]
+    HEADERS = ["日期", "媒体", "标题", "分类", "LLM 校验"]
 
     def __init__(self, rows=None, parent=None):
         super().__init__(parent)
@@ -50,7 +44,7 @@ class NewsTableModel(QAbstractTableModel):
         if role == Qt.DisplayRole:
             return self.HEADERS[section]
         if role == Qt.TextAlignmentRole:
-            if section in (0, 3, 4, 5):
+            if section in (0, 3, 4):
                 return int(Qt.AlignCenter)
             return int(Qt.AlignLeft | Qt.AlignVCenter)
         return None
@@ -68,37 +62,29 @@ class NewsTableModel(QAbstractTableModel):
             if col == 2:
                 return r.get("title") or ""
             if col == 3:
-                return None
-            if col == 4:
                 return r.get("category") or "综合"
-            if col == 5:
+            if col == 4:
                 return LLM_STATUS[r.get("llm_decision")][0]
-        if role == PILL_ROLE and col == 3:
-            level = int(r.get("match_level") or 0)
-            meta = LEVEL_META.get(level)
-            return (meta[0], meta[1]) if meta else ("未分级", "gray")
-        if role == PILL_ROLE and col == 5:
+        if role == PILL_ROLE and col == 4:
             return LLM_STATUS[r.get("llm_decision")]
         if role == Qt.ToolTipRole:
+            if col == 4 and r.get("llm_title_only"):
+                return "未取得原文首段，本次仅根据标题校验。"
             if col == 2:
                 return r.get("title") or ""
-            if col == 3:
-                level = int(r.get("match_level") or 0)
-                meta = LEVEL_META.get(level)
-                return meta[2] if meta else "未分级"
             if col == 1:
                 return r.get("media") or ""
         if role == Qt.TextAlignmentRole:
-            if col in (0, 3, 4, 5):
+            if col in (0, 3, 4):
                 return int(Qt.AlignCenter)
             return int(Qt.AlignVCenter | Qt.AlignLeft)
-        if role == Qt.ForegroundRole and col in (0, 4):
+        if role == Qt.ForegroundRole and col in (0, 3):
             return QColor(theme.MUTED)
         return None
 
 
 class SourceTableModel(QAbstractTableModel):
-    HEADERS = ["源标识", "媒体", "类型", "候选", "命中", "耗时", "状态", "说明"]
+    HEADERS = ["源标识", "媒体", "类型", "候选", "命中", "正文", "状态", "说明"]
 
     def __init__(self, rows=None, parent=None):
         super().__init__(parent)
@@ -154,12 +140,12 @@ class SourceTableModel(QAbstractTableModel):
                     return "—"
                 return int(hits)
             if col == 5:
-                sec = r.get("seconds")
-                return "—" if sec is None else f"{float(sec):.1f}s"
+                sampled = r.get("body_sampled", 0)
+                return f"{r.get('body_readable', 0)}/{sampled}" if sampled else "—"
             if col == 6:
                 return None
             if col == 7:
-                err = r.get("error")
+                err = r.get("error") or r.get("body_error")
                 if err:
                     return err[:70]
                 if r.get("count") is None:
@@ -174,12 +160,17 @@ class SourceTableModel(QAbstractTableModel):
                 return ("未体检", "gray")
             if int(r.get("count") or 0) <= 0:
                 return ("无候选", "gray")
-            if int(r.get("hits") or 0) == 0:
-                return ("零命中", "gold")
-            return ("有命中", "green")
+            sampled, readable = r.get("body_sampled", 0), r.get("body_readable", 0)
+            if not sampled:
+                return ("未抽样", "gray")
+            if not readable:
+                return ("正文未读", "danger")
+            if readable < sampled:
+                return ("部分可读", "gold")
+            return ("正文可读", "green")
         if role == Qt.ToolTipRole:
-            if col == 7 and r.get("error"):
-                return r["error"]
+            if col == 7:
+                return "\n".join(filter(None, (r.get("error"), r.get("body_error"))))
             if col == 0:
                 return r.get("key") or ""
         if role == Qt.TextAlignmentRole:

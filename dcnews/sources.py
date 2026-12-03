@@ -8,7 +8,7 @@
      - thepaper    澎湃新闻搜索 API（JSON）
   B. 聚合搜索型（全网门户聚合检索）：
      - baidu       百度资讯搜索（Scrapling 解析）
-     - toutiao     今日头条搜索（cr-params 卡片解析）
+     - toutiao     头条搜索（公开候选与原文链接）
   C. 列表型（频道/首页/按日滚动，常态监听）：
      人民网、新华网、中新网、千龙网、新京报、国际在线、光明网、央广网、
      中工网、中青在线、中国青年网、中国经济网、中国科技网、瞭望、半月谈、
@@ -320,6 +320,20 @@ def _parse_pub_time(v):
 # B. 聚合搜索型数据源
 # =========================================================
 
+def aggregate_article_allowed(url):
+    """聚合结果只接收可直接请求的公开稿件链接。"""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").rstrip(".")
+    if parsed.scheme not in ("https", "http") or not host or parsed.username is not None:
+        return False
+    if host == "toutiao.com" or host.endswith(".toutiao.com"):
+        return bool(re.fullmatch(r"/(?:group|article)/\d+/?", parsed.path))
+    return not (host in ("www.baidu.com", "baidu.com") and parsed.path == "/link")
+
+
 class BaiduSearch:
     """百度资讯搜索：全网新闻聚合（requests 拉取 + Selector 解析）。
 
@@ -369,7 +383,7 @@ class BaiduSearch:
                     href = a.attrib.get("href", "") or ""
                     if not (title and href and len(title) > 8):
                         continue
-                    if href.startswith("http://www.baidu.com/link"):
+                    if not aggregate_article_allowed(href):
                         continue
                     if href in seen:
                         continue
@@ -388,8 +402,8 @@ class BaiduSearch:
         href = a.attrib.get("href", "") or ""
         if not (title and href and len(title) > 8):
             return None
-        if href.startswith("http://www.baidu.com/link"):
-            return None  # 需二次跳转的链接无法稳定提取正文
+        if not aggregate_article_allowed(href):
+            return None
         media = ""
         for s in blk.css("span.c-color-gray"):
             label = (s.attrib.get("aria-label") or "").strip()
@@ -433,38 +447,28 @@ class ToutiaoSearch:
             page = net.fetch_page(url)
             if page is None:
                 continue
-            t = page.html_content or ""
-            meta = _toutiao_meta(t)
-            for m in re.finditer(r"cr-params='(\{\"gid\".{0,600}?)'", t):
-                raw = m.group(1)
-                tm = re.search(r'"title":"([^"]{8,90})"', raw)
-                gm = re.search(r'"gid":"?(\d{10,25})"?', raw)
-                um = re.search(r'"url":"([^"]{10,300})"', raw)
-                if not tm:
+            meta = _toutiao_meta(page.html_content or "")
+            for card in page.css("[cr-params]"):
+                try:
+                    entry = json.loads(card.attrib["cr-params"])
+                except (TypeError, ValueError):
                     continue
-                title = net.clean_text(tm.group(1))
-                gid = gm.group(1) if gm else ""
-                real = ""
-                if um and "zlink" in um.group(1):
-                    q = urllib.parse.parse_qs(
-                        urllib.parse.urlparse(um.group(1)).query)
-                    real = urllib.parse.unquote(
-                        q.get("h5_url", [""])[0]) or um.group(1)
-                elif gid:
+                if not isinstance(entry, dict):
+                    continue
+                title = net.clean_text(str(entry.get("title") or ""))
+                gid = str(entry.get("gid") or "")
+                links = [entry.get("url"), card.attrib.get("href")]
+                links.extend(link.attrib.get("href") for link in card.css("h3 a[href]"))
+                real = next((target for link in links if (target := self._article_link(link))), "")
+                if not real and re.fullmatch(r"\d{10,25}", gid):
                     real = f"https://www.toutiao.com/group/{gid}/"
-                elif um and um.group(1).startswith("http"):
-                    real = um.group(1)
                 if not (title and real) or real in seen:
                     continue
                 seen.add(real)
                 media, time_val = meta.get(gid, ("", ""))
                 d, t_s = _parse_pub_time(time_val)
                 if not d:
-                    # 兼容旧版页面：卡片内嵌 createTime（epoch 秒）
-                    cm = re.search(r'"createTime":"?(\d{10})"?',
-                                   t[m.end():m.end() + 3000])
-                    if cm:
-                        d, t_s = _parse_pub_time(cm.group(1))
+                    d, t_s = _parse_pub_time(entry.get("createTime"))
                 if not d:
                     d, t_s = parse_date_from_url(real)
                 if date_from and d and d < date_from:
@@ -474,6 +478,21 @@ class ToutiaoSearch:
                 results.append(_mk(real, title, media or "今日头条聚合",
                                    d, t_s, title, self.key))
         return results
+
+    @staticmethod
+    def _article_link(link):
+        if not isinstance(link, str) or not link:
+            return ""
+        try:
+            parsed = urllib.parse.urlsplit(link)
+            if parsed.path == "/search/jump" and parsed.hostname in (None, "so.toutiao.com"):
+                link = urllib.parse.parse_qs(parsed.query).get("url", [""])[0]
+                parsed = urllib.parse.urlsplit(link)
+            if parsed.hostname == "article.zlink.toutiao.com":
+                link = urllib.parse.parse_qs(parsed.query).get("h5_url", [""])[0]
+        except ValueError:
+            return ""
+        return link if aggregate_article_allowed(link) else ""
 
 
 def _toutiao_meta(html: str):
@@ -821,11 +840,12 @@ class Qstheory(ListSource):
 
 
 class LegalDaily(ListSource):
-    """法治日报。"""
+    """法治日报：使用原站公开索引，只收录文章详情链接。"""
     key = "legaldaily"
     media = "法治日报"
     pages = ["http://www.legaldaily.com.cn/"]
     domain = "legaldaily.com.cn"
+    art = re.compile(r"/content/\d{4}-\d{2}/\d{2}/content_\d+\.html?(?:[?#]|$)")
 
 
 class Jkb(ListSource):
@@ -853,12 +873,12 @@ class BeijingGov(ListSource):
 
 
 class Ifeng(ListSource):
-    """凤凰网（凤凰卫视新媒体）。"""
+    """凤凰资讯文字频道。"""
     key = "ifeng"
     media = "凤凰网"
-    pages = ["https://www.ifeng.com/"]
-    domain = "ifeng.com"
-    art = re.compile(r"ifeng\.com/c/\d+|ifeng\.com/a/\d+")
+    pages = ["https://news.ifeng.com/"]
+    domain = "news.ifeng.com"
+    art = re.compile(r"/(?:c|a)/[A-Za-z0-9]+/?(?:[?#]|$)")
 
 
 class Jiemian(ListSource):
@@ -1341,8 +1361,7 @@ class Takefoto(ListSource):
 
 
 # ---------- 注册表 ----------
-SEARCH_SOURCES = [CctvSearch(), ChinaDailySearch(), ThepaperSearch(),
-                  BaiduSearch(), ToutiaoSearch()]
+SEARCH_SOURCES = [CctvSearch(), ChinaDailySearch(), ThepaperSearch(), BaiduSearch(), ToutiaoSearch()]
 LIST_SOURCES = [
     PeopleRoot(), XinhuaRoot(), ChinanewsScroll(), Qianlong(), Bjnews(),
     Cri(), BjdcGov(), ChinanewsBeijing(), BeijingCultureNews(), BeijingBusinessNews(),
@@ -1364,6 +1383,7 @@ EPAPER_SOURCES = [
     Takefoto(),
 ]
 ALL_SOURCES = SEARCH_SOURCES + LIST_SOURCES + EPAPER_SOURCES
+BODY_REQUIRED_SOURCE_KEYS = {"baidu", "toutiao", "ifeng", "legaldaily"}
 
 # 搜索型源（查询词本身即"东城区/北京东城"，甄别时视为可信源）
 TRUSTED_SEARCH_KEYS = {s.key for s in SEARCH_SOURCES}

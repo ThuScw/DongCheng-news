@@ -74,6 +74,39 @@ def test_partial_request_failure_preserves_candidates(monkeypatch):
     assert "HTTP 503" in outcome["error"]
 
 
+def test_health_distinguishes_listing_from_readable_articles(monkeypatch):
+    class Sample:
+        key = "sample"
+
+        def fetch(self, *_a):
+            return [_item(f"https://example.com/{i}", f"北京市东城区文化新闻 {i}")
+                    for i in range(5)]
+
+    calls = []
+
+    def body(url, *_args, **_kwargs):
+        calls.append(url)
+        return {"first_paragraph": "东城区居民今天参加展览。" if url.endswith("/1") else ""}
+
+    monkeypatch.setattr(sources, "ALL_SOURCES", [Sample()])
+    monkeypatch.setattr(health, "enrich_article", body)
+    [result], summary = health.check_all(workers=1)
+    assert (result["count"], result["hits"], result["body_readable"], result["body_sampled"]) == (5, 5, 1, 3)
+    assert summary["with_body"] == 1 and len(calls) == 3
+    assert "1/3" in health.format_report([result], summary)
+
+
+def test_text_only_sources_do_not_insert_candidates_without_a_lead(fresh_db, monkeypatch):
+    good = _item("https://example.com/good", "北京市东城区举办社区展览", source="baidu")
+    blocked = _item("https://example.com/blocked", "北京市东城区举办社区舞会", source="baidu")
+    monkeypatch.setattr(
+        pipeline, "_check_body", lambda item, _stop: {"first_paragraph": "东城区举办文化活动。"}
+        if item is good else {})
+    count, _, _, _, _, failed = pipeline._store_items([good, blocked])
+    assert (count, failed) == (1, 1)
+    assert [row["url"] for row in fresh_db.search_news()] == [good["url"]]
+
+
 def test_forbidden_search_is_not_retried_and_keeps_other_results(monkeypatch):
     calls = []
 

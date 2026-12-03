@@ -1,3 +1,5 @@
+import json
+from html import escape
 from types import SimpleNamespace
 
 import pytest
@@ -94,6 +96,158 @@ def test_article_header_publication_time(monkeypatch, html, expected):
     monkeypatch.setattr(net, "fetch_page", lambda *_args, **_kwargs: Selector(content=html))
     result = enrich.enrich_article("https://example.com/article", "东城区新闻")
     assert result["pub_time"] == expected
+
+
+def test_phoenix_text_channel_uses_its_article_paragraph_after_the_photo():
+    url = "https://news.ifeng.com/c/8wKgIFZ6QTt"
+    page = Selector(content="""<div class="index_text_D0U1y">
+        <p><img src="photo.jpg"></p><p class="textAlignCenter">观众与福豹合影打卡</p>
+        <p>东城展区在服贸会上复刻隆福寺市集，推出多场文化展演。</p></div>""", url=url)
+    assert enrich.first_article_paragraph(page, "北京多区秀新意") == (
+        "东城展区在服贸会上复刻隆福寺市集，推出多场文化展演。")
+    assert sources.Ifeng()._url_ok(url)
+    assert not sources.Ifeng()._url_ok("https://ent.ifeng.com/c/8xWA5P6Kii4")
+
+
+def test_legaldaily_skips_a_bare_reporter_name():
+    url = "http://www.legaldaily.com.cn/index_article/content/2026-12/02/content_9501803.html"
+    page = Selector(content="""<article><p>法治日报全媒体记者 张雪泓</p>
+        <p>12月1日，北京市东城区启动九五普法规划。</p></article>""", url=url)
+    assert sources.LegalDaily()._url_ok(url)
+    assert not sources.LegalDaily()._url_ok("http://www.legaldaily.com.cn/newzt/node_111014.html")
+    assert enrich.first_article_paragraph(page, "东城区开展普法工作") == (
+        "12月1日，北京市东城区启动九五普法规划。")
+
+
+def test_aggregation_accepts_article_links_but_not_navigation_or_verification(monkeypatch):
+    assert "toutiao" in {source.key for source in sources.ALL_SOURCES}
+    for url in ("https://news.fang.com/2026-10-26/55192432.htm",
+                "https://www.toutiao.com/group/7699316763569979942/",
+                "https://ent.ifeng.com/c/8xWA5P6Kii4"):
+        assert sources.aggregate_article_allowed(url)
+    assert not sources.aggregate_article_allowed("https://www.baidu.com/link?url=123")
+    assert not sources.aggregate_article_allowed("https://www.toutiao.com/")
+    url = "https://baijiahao.baidu.com/s?id=123"
+    assert sources.aggregate_article_allowed(url)
+    page = Selector(content="<title>访问验证-测试</title><article><p>请点击按钮完成访问验证。</p></article>")
+    monkeypatch.setattr(net, "fetch_page", lambda *_args, **_kwargs: page)
+    assert not enrich.enrich_article(url, "东城新闻")["first_paragraph"]
+
+
+@pytest.mark.parametrize("same_article", [True, False])
+def test_fang_mobile_body_canonical_verifies_the_same_article(monkeypatch, same_article):
+    url = "https://news.fang.com/2026-10-26/55192432.htm"
+    mobile = "https://m.fang.com/news/bj/0_55192432.html"
+    lead = "北京市东城区本周发布新的房产专题信息。"
+
+    def fetch(address, **_kwargs):
+        if address == url:
+            html = "<title>访问验证-房天下</title>"
+        else:
+            assert address == mobile
+            canonical = url if same_article else url.replace("55192432", "11111111")
+            html = (f'<link rel="canonical" href="{canonical}"><div class="conWord articleN">'
+                    f'<p>[摘要] 这是一条摘要。</p><p>{lead}</p></div>')
+        return html, Selector(content=html, url=address)
+
+    monkeypatch.setattr(net, "fetch_page_with_referer", fetch)
+    detail = enrich.enrich_article(url, "房产专题信息")
+    assert detail["first_paragraph"] == (lead if same_article else "")
+    if same_article:
+        assert detail["body_url"] == mobile
+
+
+def test_legaldaily_exact_https_article_uses_the_public_http_copy(monkeypatch):
+    title = "北京市东城区启动普法规划"
+    article = "www.legaldaily.com.cn/index_article/content/2026-12/02/content_9501803.html"
+    addresses = []
+
+    def fetch(url, **_kwargs):
+        addresses.append(url)
+        if url.startswith("https:"):
+            return None
+        return Selector(content=f"<h1>{title}</h1><div class='content-two'><p>"
+                        "12月1日，北京市东城区启动普法规划。</p></div>", url=url)
+
+    monkeypatch.setattr(net, "fetch_page", fetch)
+    result = enrich.enrich_article("https://" + article, title)
+    assert addresses == ["https://" + article, "http://" + article]
+    assert result["first_paragraph"] == "12月1日，北京市东城区启动普法规划。"
+    assert result["body_url"] == addresses[1]
+
+
+def test_structured_video_description_is_not_treated_as_its_transcript():
+    url = "https://v.ifeng.com/c/8xWA5P6Kii4"
+    title = "东城区培育产城融合发展新增长极"
+    lead = "发布会上，东城区介绍了下一阶段的政策和产业发展计划。"
+    data = {"@graph": [{"@type": "VideoObject", "name": title, "description": lead}]}
+    def page():
+        return Selector(content='<script type="application/ld+json">'
+                        + json.dumps(data, ensure_ascii=False) + "</script>", url=url)
+    assert enrich.first_article_paragraph(page(), title, extracted_text=lead) == ""
+    data["@graph"][0]["transcript"] = lead
+    assert enrich.first_article_paragraph(page(), title) == lead
+
+
+def test_toutiao_can_read_an_exact_dated_copy_from_the_named_publisher(monkeypatch, fresh_db):
+    title = "东城区街道举办文化活动"
+    day = "2026-12-03"
+    original = "https://www.chinanews.com.cn/sh/2026/12-03/1234567.shtml"
+    group = "https://www.toutiao.com/group/7714313423986754083/"
+    lead = "北京市东城区街道开展文化活动，邀请社区居民免费参加。"
+    fresh_db.insert_news({"url": original, "title": title, "pub_date": day, "media": "中新网"})
+    pages = {
+        group: "<html><body></body></html>",
+        original: f"<h1>{title}</h1><article><p>{lead}</p></article>",
+    }
+    monkeypatch.setattr(net, "fetch_page",
+                        lambda url, **_kwargs: Selector(content=pages[url], url=url))
+    monkeypatch.setattr(enrich, "_publisher_day_index", lambda *_args: ())
+    result = enrich.enrich_article(group, title, media="中国新闻网", pub_date=day)
+    assert result["first_paragraph"] == lead and result["body_url"] == original
+    assert not enrich.enrich_article(group, title, media="中国新闻网",
+                                     pub_date="2026-12-02")["first_paragraph"]
+
+
+def test_toutiao_recovers_from_the_public_publisher_list_before_it_is_in_the_library(
+        monkeypatch, fresh_db):
+    title = "东城区街道举办文化活动"
+    day = "2026-12-03"
+    group = "https://www.toutiao.com/group/7714313423986754083/"
+    original = "https://www.chinanews.com.cn/sh/2026/12-03/1234567.shtml"
+    lead = "北京市东城区街道开展文化活动，邀请居民参加。"
+    calls = []
+
+    def fetch(url, **_kwargs):
+        html = "" if url == group else f"<h1>{title}</h1><article><p>{lead}</p></article>"
+        return Selector(content=html, url=url)
+
+    def list_fetch(_self, date_from, date_to):
+        calls.append((date_from, date_to))
+        return [sources._mk(original, title, "中新网", day)]
+
+    enrich._publisher_day_index.cache_clear()
+    monkeypatch.setattr(net, "fetch_page", fetch)
+    monkeypatch.setattr(sources.ChinanewsScroll, "fetch", list_fetch)
+    try:
+        for _ in range(2):
+            result = enrich.enrich_article(group, title, media="中国新闻网", pub_date=day)
+            assert result["first_paragraph"] == lead and result["body_url"] == original
+        assert calls == [(day, day)]
+        assert fresh_db.count_news() == 0
+    finally:
+        enrich._publisher_day_index.cache_clear()
+
+
+def test_toutiao_search_prefers_the_published_article_link(monkeypatch):
+    source = sources.ToutiaoSearch()
+    url = "https://www.chinanews.com.cn/sh/2026/12-03/1234567.shtml"
+    entry = {"gid": "7714313423986754083", "title": "东城区街道举办文化活动", "url": url}
+    text = escape(json.dumps(entry), quote=True)
+    monkeypatch.setattr(net, "fetch_page", lambda *_args, **_kwargs:
+                        Selector(content=f'<div cr-params="{text}"></div>'))
+    [item] = source.search("2026-12-03", "2026-12-03")
+    assert item["url"] == url and item["pub_date"] == "2026-12-03"
 
 
 def test_beijing_business_canonicalizes_article_links(monkeypatch):

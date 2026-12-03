@@ -173,13 +173,15 @@ def test_upgrade_reviews_old_rows_and_hides_rejected_rows(api, fresh_db, monkeyp
     with conn:
         conn.execute("DROP INDEX idx_unscreened_news")
         conn.execute("ALTER TABLE news DROP COLUMN llm_decision")
+        conn.execute("ALTER TABLE news DROP COLUMN llm_title_only")
         conn.execute("ALTER TABLE news_screening DROP COLUMN news_id")
+        conn.execute("ALTER TABLE news_screening DROP COLUMN leased")
     monkeypatch.setattr(net, "fetch_page", lambda *_a, **_kw:
                         _page("北京市东城区发生的事情，这是待审核的首段。"))
     api.side_effect = [_response("1"), _response("0")]
     gate = screening.NewsScreening.configured()
-    assert gate.review_history() == (2, False)
-    assert gate.review_history() == (0, False)
+    assert gate.review_history() == screening.HistoryReviewResult(reviewed=2)
+    assert gate.review_history() == screening.HistoryReviewResult()
     assert api.call_count == 2
     [kept] = fresh_db.search_news()
     assert kept["id"] == original_id and kept["llm_decision"] == 1
@@ -194,19 +196,49 @@ def test_upgrade_reviews_old_rows_and_hides_rejected_rows(api, fresh_db, monkeyp
     assert not fresh_db.insert_news(rejected)
 
 
-def test_history_failure_keeps_row_and_reuses_first_paragraph(api, fresh_db, monkeypatch):
+@pytest.mark.parametrize("lead", [
+    "", "北京市东城区社区展览对公众开放。",
+])
+def test_history_api_failure_keeps_row_and_reuses_input(api, fresh_db, monkeypatch, lead):
     item = _article("https://example.com/history", "北京东城区社区展览")
     fresh_db.insert_news(item)
-    page = Mock(side_effect=[None, _page("北京市东城区社区展览对公众开放。")])
+    page = Mock(return_value=_page(lead) if lead else None)
     monkeypatch.setattr(net, "fetch_page", page)
     monkeypatch.setattr(screening, "ARTICLE_RETRY_SECONDS", 0)
     monkeypatch.setattr(screening, "API_RETRY_SECONDS", 0)
     api.side_effect = [_response(status=402), _response("1")]
     gate = screening.NewsScreening.configured()
-    for expected_calls in (0, 1):
-        assert gate.review_history() == (0, False)
-        assert fresh_db.search_news()[0]["llm_decision"] is None
-        assert api.call_count == expected_calls
-    assert gate.review_history() == (1, False)
-    assert page.call_count == 2
-    assert fresh_db.search_news()[0]["llm_decision"] == 1
+    result = gate.review_history()
+    assert (result.reviewed, result.has_more) == (0, False)
+    assert "HTTP 402" in result.error
+    assert fresh_db.search_news()[0]["llm_decision"] is None
+    assert gate.review_history() == screening.HistoryReviewResult(reviewed=1, title_only=int(not lead))
+    assert page.call_count == 1
+    assert api.call_count == 2
+    for call in api.call_args_list:
+        assert json.loads(call.kwargs["json"]["messages"][1]["content"]) == {
+            "标题": item["title"], "首段正文": lead,
+        }
+    row = fresh_db.search_news()[0]
+    assert row["llm_decision"] == 1
+    assert row["llm_title_only"] == int(not lead)
+
+
+def test_manual_history_retries_deferred_candidates_without_taking_active_leases(
+        api, fresh_db, monkeypatch):
+    for index in range(2):
+        fresh_db.insert_news(_article(f"https://example.com/history/{index}", f"东城稿件 {index}"))
+    fresh_db.enqueue_historical_screening()
+    active, waiting = fresh_db.due_screening(historical=True)
+    assert fresh_db.claim_screening(active["url_hash"], historical=True)
+    waiting_key = waiting["url_hash"]
+    lease, payload = fresh_db.claim_screening(waiting_key, historical=True)
+    fresh_db.defer_screening(waiting_key, lease, payload, 3600, historical=True)
+    monkeypatch.setattr(net, "fetch_page", lambda *_a, **_kw:
+                        _page("北京市东城区社区展览对公众开放。"))
+    api.return_value = _response("1")
+    gate = screening.NewsScreening.configured()
+    assert gate.review_history() == screening.HistoryReviewResult()
+    assert gate.review_history(retry_deferred=True) == screening.HistoryReviewResult(reviewed=1)
+    assert gate.review_history(retry_deferred=True) == screening.HistoryReviewResult()
+    assert api.call_count == 1

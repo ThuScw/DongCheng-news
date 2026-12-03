@@ -19,13 +19,61 @@ MONITOR_WINDOW_DAYS = 3
 def _check_body(item, should_stop):
     try:
         with net.source_requests(should_stop) as requests:
-            detail = enrich_article(item["url"], item["title"], item["summary"])
+            detail = enrich_article(item["url"], item["title"], item["summary"],
+                                    media=item.get("media", ""), pub_date=item.get("pub_date", ""))
         if requests["errors"]:
             detail["request_error"] = requests["errors"][0]
         return detail
     except Exception:
         log.warning("正文补查失败：%s", item["url"], exc_info=True)
         return {}
+
+
+def _apply_article_detail(item, detail):
+    item = dict(item)
+    for field in ("summary", "units", "category", "pub_date", "pub_time"):
+        if detail.get(field):
+            item[field] = detail[field]
+    if "first_paragraph" in detail:
+        item["first_paragraph"] = detail["first_paragraph"]
+    if detail.get("content"):
+        item["content"] = detail["content"]
+    return item
+
+
+def _verify_text_sources(items, should_stop):
+    targets = {item["url"]: item for item in items
+               if item["source_key"] in sources.BODY_REQUIRED_SOURCE_KEYS
+               and not item.get("first_paragraph") and not db.exists_news(item["url"])}
+    if not targets:
+        return items, 0
+    verified = {}
+    failed = Counter()
+    with ThreadPoolExecutor(max_workers=config.BODY_SCAN_WORKERS) as executor:
+        for url, detail in zip(targets, executor.map(
+                lambda item: _check_body(item, should_stop), targets.values())):
+            if should_stop and should_stop():
+                break
+            if detail.get("first_paragraph"):
+                verified[url] = detail
+            else:
+                failed[targets[url]["source_key"]] += 1
+    for key, count in failed.items():
+        log.info("未通过正文检查（%s）：%d 个候选未读到可用首段。", key, count)
+    eligible = []
+    for item in items:
+        url = item["url"]
+        if (item["source_key"] not in sources.BODY_REQUIRED_SOURCE_KEYS
+                or item.get("first_paragraph") or url not in targets):
+            eligible.append(item)
+        elif url in verified:
+            eligible.append(_apply_article_detail(item, verified[url]))
+    return eligible, sum(failed.values())
+
+
+def _in_window(item, start, end):
+    day = item.get("pub_date")
+    return not day or ((not start or day >= start) and (not end or day <= end))
 
 
 def _store_items(items, should_stop=None, date_from=None, date_to=None,
@@ -68,13 +116,7 @@ def _store_items(items, should_stop=None, date_from=None, date_to=None,
                         failed_sources[it["source_key"]] += 1
                         first_errors.setdefault(it["source_key"], error)
                     continue
-                item = dict(it, content=result["content"],
-                            summary=result["summary"], units=result["units"],
-                            category=result["category"],
-                            pub_date=result["pub_date"] or it["pub_date"],
-                            pub_time=result["pub_time"] or it["pub_time"])
-                if "first_paragraph" in result:
-                    item["first_paragraph"] = result["first_paragraph"]
+                item = _apply_article_detail(it, result)
                 body_hits, _ = sources.filter_dongcheng([item], include_body=True)
                 if body_hits:
                     hits.append(item)
@@ -88,8 +130,7 @@ def _store_items(items, should_stop=None, date_from=None, date_to=None,
 
     eligible = []
     for it in hits:
-        day = it.get("pub_date")
-        if day and ((date_from and day < date_from) or (date_to and day > date_to)):
+        if not _in_window(it, date_from, date_to):
             continue
         # 入库即基于标题+摘要计算单位与分类（详情富化后再升级）
         it.setdefault("units", match_units(it["title"], it.get("summary", "")))
@@ -97,6 +138,9 @@ def _store_items(items, should_stop=None, date_from=None, date_to=None,
                       match_category(it["title"], it.get("summary", "")))
         eligible.append(it)
 
+    eligible, unreadable = _verify_text_sources(eligible, should_stop)
+    body_failed += unreadable
+    eligible = [it for it in eligible if _in_window(it, date_from, date_to)]
     if screening is not None:
         screening.enqueue(eligible, date_from, date_to)
         inserted, dup = screening.drain(source_key)

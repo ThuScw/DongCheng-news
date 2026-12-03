@@ -41,10 +41,10 @@ class SourcesPage(QWidget):
         lay.addWidget(header)
 
         self._stats = StatsStrip([
-            ("total", "数据源总数", None),
-            ("hits", "有命中", "green"),
-            ("zero", "零命中", "gold"),
-            ("failed", "异常", "danger"),
+            ("total", "登记来源", None),
+            ("readable", "正文可读", "green"),
+            ("unreadable", "正文未读", "gold"),
+            ("failed", "入口失败", "danger"),
         ])
         lay.addWidget(self._stats)
 
@@ -60,8 +60,9 @@ class SourcesPage(QWidget):
         self._status.setObjectName("Muted")
         head.addWidget(self._status)
         head.addStretch(1)
-        hint = QLabel("体检会并发请求全部数据源，约需 1–3 分钟")
+        hint = QLabel("每源最多抽 3 篇原文，优先抽命中稿件")
         hint.setObjectName("Faint")
+        hint.setWordWrap(True)
         head.addWidget(hint)
         card.body.addLayout(head)
 
@@ -85,12 +86,12 @@ class SourcesPage(QWidget):
         hh.setSectionResizeMode(5, QHeaderView.Fixed)
         hh.setSectionResizeMode(6, QHeaderView.Fixed)
         hh.setSectionResizeMode(7, QHeaderView.Stretch)
-        table.setColumnWidth(0, 170)
-        table.setColumnWidth(1, 150)
-        table.setColumnWidth(2, 80)
-        table.setColumnWidth(3, 70)
-        table.setColumnWidth(4, 70)
-        table.setColumnWidth(5, 70)
+        table.setColumnWidth(0, 135)
+        table.setColumnWidth(1, 126)
+        table.setColumnWidth(2, 65)
+        table.setColumnWidth(3, 60)
+        table.setColumnWidth(4, 60)
+        table.setColumnWidth(5, 67)
         table.setColumnWidth(6, 96)
         self._table = table
         card.body.addWidget(table, 1)
@@ -127,24 +128,20 @@ class SourcesPage(QWidget):
         summary = self.ctx.health_summary
         if not summary:
             self._stats.set_value("total", len(self._catalog), "全部注册源")
-            for key in ("hits", "zero", "failed"):
+            for key in ("readable", "unreadable", "failed"):
                 self._stats.set_value(key, "—", "运行体检后统计")
             return
-        results = self.ctx.health_results
-        zero = len([r for r in results
-                    if not r.get("error") and int(r.get("count") or 0) > 0
-                    and int(r.get("hits") or 0) == 0])
         self._stats.set_value(
             "total", summary.get("total", len(self._catalog)),
             summary.get("window", ""))
         self._stats.set_value(
-            "hits", summary.get("with_hits", 0), "本窗口有产出")
-        self._stats.set_value("zero", zero, "可达但无命中")
+            "readable", summary["with_body"], f"共抽样 {summary['body_sampled']} 个来源")
+        self._stats.set_value("unreadable", summary["without_body"], "抽样原文均未读到首段")
         self._stats.set_value("failed", summary.get("failed", 0),
                               f"另有 {summary.get('partial', 0)} 源部分失败")
         self._status.setText(
             f"体检完成 · 窗口 {summary.get('window', '')} · "
-            f"可达 {summary.get('alive', 0)} / 无候选 {summary.get('degraded', 0)}")
+            f"{summary.get('degraded', 0)} 个来源暂无候选，未做正文抽样")
 
     # ---------------- 体检 ----------------
 

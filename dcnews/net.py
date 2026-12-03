@@ -171,7 +171,7 @@ def fetch_page_decoded(url, encoding="gb18030", retries=1, timeout=None):
         response = get_session().get(url, timeout=timeout)
         response.raise_for_status()
         response.encoding = encoding
-        return Selector(content=response.text)
+        return Selector(content=response.text, url=response.url or url)
 
     return _request(url, fetch, retries)
 
@@ -263,7 +263,7 @@ def fetch_page_with_referer(url: str, encoding: str = "",
             text = response.text
         else:
             text = decode_any(response.content)
-        return text, Selector(content=text)
+        return text, Selector(content=text, url=response.url or url)
 
     return _request(url, fetch, retries) or (None, None)
 

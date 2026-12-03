@@ -2,6 +2,8 @@
 """主窗口：侧边栏、页面栈、系统托盘与退出流程。"""
 import logging
 import threading
+import time
+from dataclasses import dataclass
 
 from PySide6.QtCore import QSize, QTimer, Qt
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QHBoxLayout,
@@ -31,6 +33,14 @@ NAV_ITEMS = [
 ]
 
 
+@dataclass
+class _ManualHistoryReview:
+    started_at: int
+    retry_deferred: bool = True
+    reviewed: int = 0
+    title_only: int = 0
+
+
 class MainWindow(QMainWindow):
     def __init__(self, ctx: AppContext):
         super().__init__()
@@ -49,6 +59,7 @@ class MainWindow(QMainWindow):
         self._side_interval.setText(
             f"轮询间隔 {self.ctx.interval_min()} 分钟")
         self._history_stop = threading.Event()
+        self._manual_review = None
         self._history_timer = QTimer(self, singleShot=True)
         self._history_timer.timeout.connect(self._start_history_review)
         self._history_timer.start(0)
@@ -186,6 +197,7 @@ class MainWindow(QMainWindow):
         self.ctx.jobs.busy_changed.connect(self._finish_quit)
         self.ctx.history_jobs.busy_changed.connect(self._finish_quit)
         self._pages["settings"].screening_saved.connect(self._history_settings_changed)
+        self._pages["news"].llm_review_requested.connect(self._request_manual_review)
         self.ctx.monitor.heartbeat.connect(
             lambda stamp: self._side_heartbeat.setText(f"最近成功响应 {stamp}"))
         self.ctx.interval_changed.connect(
@@ -215,7 +227,20 @@ class MainWindow(QMainWindow):
 
     def _history_settings_changed(self):
         self._history_stop.set()
+        if self._manual_review is not None:
+            self._finish_manual_review("模型配置已更新，可点击「LLM校验」重新开始。")
         self._history_timer.start(0)
+
+    def _request_manual_review(self):
+        if self._manual_review is not None:
+            return
+        self._manual_review = _ManualHistoryReview(int(time.time()))
+        self._pages["news"].set_review_status("正在校验新闻库中的未校验稿件…", running=True)
+        self._history_timer.start(0)
+
+    def _finish_manual_review(self, text):
+        self._manual_review = None
+        self._pages["news"].set_review_status(text)
 
     def _start_history_review(self):
         if self._quitting:
@@ -223,36 +248,73 @@ class MainWindow(QMainWindow):
         if self.ctx.history_jobs.is_busy():
             self._history_timer.start(1_000)
             return
-        self._history_timer.start(60_000)
+        manual = self._manual_review
         try:
             settings = llm_config.load_settings()
-            if not settings.enabled:
+            if not settings.enabled and manual is None:
+                self._history_timer.start(60_000)
                 return
             settings.endpoint()
         except (OSError, ValueError):
+            if manual is not None:
+                self._finish_manual_review("请在「设置 → 新闻筛查 → 配置模型」中保存有效的模型配置。")
+            self._history_timer.start(60_000)
             return
         self._history_stop = threading.Event()
         gate = NewsScreening(settings, self._history_stop.is_set)
-        self.ctx.history_jobs.submit(gate.review_history, on_done=self._history_review_done,
-                                     on_error=self._history_review_error)
+        queued = self.ctx.history_jobs.submit(
+            gate.review_history,
+            retry_deferred=bool(manual and manual.retry_deferred),
+            due_by=manual.started_at if manual else None,
+            on_done=self._history_review_done, on_error=self._history_review_error)
+        if not queued:
+            self._history_timer.start(1_000)
+        elif manual is not None:
+            manual.retry_deferred = False
 
     def _history_review_done(self, result):
         if self._quitting:
             return
-        reviewed, has_more = result
-        if reviewed:
+        if result.reviewed:
             current = self._stack.currentWidget()
             if current is self._pages["news"]:
                 current.refresh_history()
             elif current is self._pages["dashboard"]:
                 current.refresh_all()
-        delay = 0 if has_more or self._history_stop.is_set() else 60_000
+        manual = self._manual_review
+        if manual is not None:
+            if manual.retry_deferred:
+                self._history_timer.start(0)
+                return
+            manual.reviewed += result.reviewed
+            manual.title_only += result.title_only
+            summary = f"已校验 {manual.reviewed} 条"
+            if manual.title_only:
+                summary += f"（其中仅标题 {manual.title_only} 条）"
+            if result.error:
+                self._finish_manual_review(
+                    f"{summary}，剩余 {result.remaining} 条未校验 · {result.error}")
+            elif result.has_more:
+                self._pages["news"].set_review_status(
+                    f"正在校验，{summary}…", running=True)
+            elif result.remaining:
+                self._finish_manual_review(
+                    f"{summary}，仍有 {result.remaining} 条待校验。")
+            elif manual.reviewed:
+                self._finish_manual_review(f"校验完成 · {summary}。")
+            else:
+                self._finish_manual_review("新闻库没有待校验的稿件。")
+        delay = 0 if result.has_more or self._history_stop.is_set() else 60_000
         self._history_timer.start(delay)
 
     def _history_review_error(self, error):
         logger.error("历史稿件筛查任务失败：\n%s", error)
         if not self._quitting:
-            self._history_timer.start(0 if self._history_stop.is_set() else 60_000)
+            manual = self._manual_review
+            if manual is not None and not manual.retry_deferred:
+                self._finish_manual_review("校验任务失败，详情见运行日志。")
+            self._history_timer.start(
+                0 if self._history_stop.is_set() or self._manual_review else 60_000)
 
     # ---------------- 监听状态 ----------------
 
