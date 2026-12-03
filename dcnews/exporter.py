@@ -10,11 +10,11 @@
 """
 import os
 import re
+import tempfile
 from datetime import datetime, timedelta
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, Side
-from openpyxl.utils import get_column_letter
 
 from . import config, db
 
@@ -58,24 +58,15 @@ def _dedupe_rows(rows):
     return out
 
 
-def fetch_weekly_rows(days=7):
-    """最近 days 天（含今日）的命中新闻，按发布日期升序。"""
+def weekly_range(days=7):
     today = datetime.now().date()
-    d_from = (today - timedelta(days=days - 1)).strftime("%Y-%m-%d")
-    d_to = today.strftime("%Y-%m-%d")
-    rows = db.query_by_date_range(d_from, d_to)
-    # 无发布日期的条目：按入库时间归入窗口则保留（用抓取日期兜底）
-    no_date = db.query_no_date()
-    fetched_in_window = []
-    for r in no_date:
-        fa = (r["fetched_at"] or "")[:10]
-        if d_from <= fa <= d_to:
-            fetched_in_window.append(dict(r, pub_date=fa))
-    rows = [dict(r) for r in rows] + fetched_in_window
-    rows = _dedupe_rows(rows)
-    rows.sort(key=lambda r: (r["pub_date"] or "9999", r["media"] or "",
-                             r["title"] or ""))
-    return rows, d_from, d_to
+    return (today - timedelta(days=days - 1)).isoformat(), today.isoformat()
+
+
+def fetch_weekly_rows(days=7):
+    """最近 days 天（含今日）可列入周报的新闻。"""
+    d_from, d_to = weekly_range(days)
+    return _dedupe_rows(db.report_rows(d_from, d_to)), d_from, d_to
 
 
 def build_sheet(rows, d_from, d_to, title=None):
@@ -144,23 +135,38 @@ def build_sheet(rows, d_from, d_to, title=None):
     return wb
 
 
-def export_weekly(days=7, out_path=None, quiet=False):
-    """生成最近一周的统计 Excel。返回文件路径。"""
+def default_report_path(date_from=None, date_to=None):
+    suffix = "筛选结果"
+    if date_from and date_to:
+        suffix = f"{date_from.replace('-', '')}-{date_to.replace('-', '')}"
+    return os.path.join(config.EXPORT_DIR, f"东城区新闻发稿统计_{suffix}.xlsx")
+
+
+def export_range(date_from=None, date_to=None, out_path=None, quiet=False,
+                 *, text="", media=None, level=None):
+    """导出给定发布日期区间与筛选条件内的稿件，返回文件路径。"""
     db.init_db()
-    rows, d_from, d_to = fetch_weekly_rows(days)
+    rows = _dedupe_rows(db.report_rows(
+        date_from, date_to, text=text, media=media, level=level))
     if not rows:
-        print(f"最近 {days} 天内暂无命中新闻，"
-              f"可先运行 `start` 或 `crawl` 抓取数据。")
+        if not quiet:
+            print("所选范围内没有符合条件且发布日期已知的稿件。")
         return None
+    d_from = date_from or rows[0]["pub_date"]
+    d_to = date_to or rows[-1]["pub_date"]
     wb = build_sheet(rows, d_from, d_to)
     if not out_path:
-        out_path = os.path.join(
-            config.EXPORT_DIR,
-            f"东城区新闻发稿统计_{d_from.replace('-', '')}"
-            f"-{d_to.replace('-', '')}.xlsx")
+        out_path = default_report_path(d_from, d_to)
     parent = os.path.dirname(os.path.abspath(out_path))
     os.makedirs(parent, exist_ok=True)
-    wb.save(out_path)
+    fd, temporary_path = tempfile.mkstemp(dir=parent, suffix=".xlsx")
+    os.close(fd)
+    try:
+        wb.save(temporary_path)
+        os.replace(temporary_path, out_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
     if not quiet:
         print(f"已导出：{out_path}")
         print(f"统计区间：{d_from} ~ {d_to}，共 {len(rows)} 条")
@@ -171,3 +177,8 @@ def export_weekly(days=7, out_path=None, quiet=False):
         for k, v in sorted(by_media.items(), key=lambda x: -x[1]):
             print(f"  {k}: {v} 条")
     return out_path
+
+
+def export_weekly(days=7, out_path=None, quiet=False):
+    """生成最近一周的统计 Excel。返回文件路径。"""
+    return export_range(*weekly_range(days), out_path=out_path, quiet=quiet)

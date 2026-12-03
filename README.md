@@ -1,4 +1,4 @@
-# dcnew —— 北京市东城区新闻监测爬取 CLI（CLI-1.0 发布版）
+# 东城区新闻监测（桌面版 1.0 / CLI-1.0）
 
 基于 **[Scrapling](https://github.com/D4Vinci/Scrapling)**（自适应网页抓取引擎）与
 **[GNE / GeneralNewsExtractor](https://github.com/GeneralNewsExtractor/GeneralNewsExtractor)**
@@ -34,6 +34,52 @@ dcnew doctor 7           # 以 7 天回看窗口体检
 - 项目根目录执行 `./dcnew <命令>`（自动寻找 `.venv` 或系统 Python3）；
 - `pip install .` 后全局使用 `dcnew <命令>`（pyproject.toml 已配置入口）。
 
+## 桌面版（1.0，Windows 安装包）
+
+面向不配置 Python 环境的使用者，提供一键安装的 Windows 桌面版：
+
+1. 双击 `DongChengNews-Setup-1.0.exe`，按向导弹窗完成安装
+   （安装到当前用户目录，无需管理员权限）；
+2. 安装完成后自动启动，也可从桌面或开始菜单打开「东城区新闻监测」；
+3. 后续升级直接运行新版安装包覆盖安装，已抓取的数据保留。
+
+- **概览**：运行状态、来源成功与失败统计、近 7 天发稿趋势、启动/停止监听、补爬详情与自选区间周报；
+- **新闻库**：关键词 / 自选日期 / 媒体 / 级别筛选、原文详情、周报纳入或排除、导出筛选结果；
+- **数据源**：57 源目录与健康体检结果（探测不写库）；
+- **运行日志**：尾部实时查看，可选 2 秒自动刷新；
+- **设置**：数据路径、轮询间隔、版本信息。
+
+关闭窗口默认最小化到系统托盘，监听继续；只有从托盘菜单选择「退出」才会
+结束程序。重新打开桌面版后，之前启用的监听会恢复并检查是否需要断点补爬；
+使用「停止监听」可关闭下次启动时的自动恢复。若 CLI 守护进程正在同一数据目录
+运行，请先停止它，再启动桌面监听。
+数据默认写入 `D:\dcnew`（存在可写 D 盘时），否则写入
+`%LOCALAPPDATA%\DongChengNews`；详见下文「数据存储位置」。
+
+### 从源码运行界面
+
+```bash
+pip install ".[gui]"      # 或单独安装：pip install "PySide6>=6.8,<7"
+python -m dcnews.gui      # 安装后也可使用 dcnew-gui
+```
+
+### 构建安装包
+
+构建依赖 PyInstaller（已在开发环境安装）与
+[Inno Setup 6](https://jrsoftware.org/isinfo.php)（默认路径
+`C:\Program Files (x86)\Inno Setup 6\ISCC.exe`，也可用环境变量
+`INNO_SETUP` 指定 ISCC.exe）：
+
+```bash
+python packaging/build.py                  # 打包 + 冻结自检 + 生成安装包
+python packaging/build.py --online-selftest  # 自检额外验证真实联网抓取
+python packaging/build.py --installer-only   # 只重编安装包，不重打程序
+```
+
+产物为 `dist/DongChengNews/`（免安装目录）与
+`dist/DongChengNews-Setup-1.0.exe`（安装包）。构建脚本会自动执行冻结自检
+（依赖导入、数据库、正文抽取、Excel、Qt 资源、CA 证书），失败即中止。
+
 ## 数据源（注册 57 个）
 
 **一、检索/聚合型（5）**
@@ -58,8 +104,8 @@ dcnew doctor 7           # 以 7 天回看窗口体检
 北京日报、北京晚报、北京青年报（京报集团数字报）、人民日报电子版、
 光明日报电子版、北晚在线（takefoto.cn）。
 
-电子报版面按日期组织 URL，`dcnew start 日期` 可回溯补爬，
-**默认最多回溯 180 天**（`config.EPAPER_MAX_BACKFILL_DAYS`）。
+电子报版面按日期组织 URL，`dcnew start 日期` 可回溯补爬。补爬区间含结束日
+最多 180 天。普通列表源只能查看当前入口页，具体候选日期和请求结果见桌面版「补爬详情」。
 京报集团数字报要求 `Referer` 请求头（已内置）；同一站点不同日期的页面编码可能
 不一致，已做 UTF-8 / GB18030 自动探测。摘要字段写入版面信息
 （如"【版面】第3版·北京新闻"），对应人工统计表的版面列；
@@ -70,13 +116,13 @@ dcnew doctor 7           # 以 7 天回看窗口体检
 `dcnew doctor` 并发探测全部注册源（不写库），报告中同时给出两列：
 
 - **候选数**：页面解析出的链接数，反映"抓得到多少"；
-- **命中数**：再经东城区关键词甄别后的条数，反映"对本项目有多少有效产出"。
+- **命中数**：仅统计标题和已有摘要通过东城区关键词初筛的条数。实际抓取另外补查候选正文。
 
 状态含义：
 - `√` 存活且有命中；
 - `△ 可达但本窗口无候选` / `△ 可达，但关键词零命中`：源本身可达，但当前窗口
   没有相关内容或解析规则需要维护；
-- `×` 请求或解析异常（有异常源时命令退出码为 1，便于接入定时告警）。
+- `△ 部分请求失败` / `× 失败` 分别表示来源有部分响应或完全失败，有失败请求的体检退出码为 1。
 
 建议在首次部署、站点改版后或定期巡检时运行，以实际命中而非注册数量评估覆盖。
 
@@ -88,10 +134,14 @@ dcnew doctor 7           # 以 7 天回看窗口体检
   单位别名归一为规范展示名，并按区领导机关/委办局/街道/区属单位分级排序；
 - **其它区消歧**：文档未出现"东城"、却只出现其它区（如"朝阳区文旅局"）时，
   不把通用"区X局"别名计为东城区单位；
-- **标题级去重**：同一媒体 + 同一标题视为同一条稿件（跨 PC/移动版、聚合源
-  多链接），跨媒体同题仍分别保留，便于统计各媒体发稿量；
+- **正文补查**：每轮为每个源最多补查 6 条未通过首轮筛选且近期未检查的候选，
+  让只在正文出现东城区信息的稿件也能入库。概览显示本轮待查与失败条数；
+- **标题级去重**：同一媒体 + 同一标题 + 同一发布日期视为同一条稿件。
+  跨日或跨媒体同题分别保留，缺发布日期的记录先按 URL 去重；
 - **日期可靠性**：文章页 meta/正文优先，URL 日期仅在路径中且数字边界明确时
   采用，避免从长数字 ID 中截出假日期；
+- **周报日期**：发布日期未知的稿件保留在新闻库，待补齐发布日期后可进入周报。
+  新闻库中手动排除的稿件不会导出，可随时恢复纳入；
 - **Excel 安全**：以 `= + - @` 开头的抓取文本会加前缀，防止被 Excel 当作公式。
 
 > 说明：当前版本仍是"规则 + 词典"甄别。语义层面的噪音（例如仅在相关新闻中
@@ -100,17 +150,22 @@ dcnew doctor 7           # 以 7 天回看窗口体检
 
 ## 安装
 
+普通使用者请直接使用上文「桌面版」中的安装包。以下为从源码运行的开发方式：
+
 ```bash
 # 项目根目录（DongCheng-News/）
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 pip install .          # 可选：安装 dcnew 命令入口
+pip install ".[gui]"   # 可选：安装桌面界面依赖（PySide6）
 ./dcnew status         # 状态查询（首次运行自动初始化数据库）
+python -m dcnews.gui   # 可选：启动桌面界面
 ```
 
 依赖：`scrapling>=0.5`、`gne`、`requests`、`openpyxl`、
 `patchright`、`curl_cffi`、`browserforge`
 （后三者是 Scrapling 0.5 内部无条件导入但 wheel 未声明的依赖，本项目已显式列出）。
+桌面界面额外需要 `PySide6>=6.8,<7`（LGPL，安装包较大）。
 
 ## 已知限制
 
@@ -141,8 +196,10 @@ pip install .          # 可选：安装 dcnew 命令入口
 |---|---|---|
 | 1 | 设置了环境变量 `DCNEW_HOME` | 该变量指定的绝对路径 |
 | 2 | 源码目录运行（项目根有 `dcnews.py`） | 项目根目录（`data/ logs/ exports/`） |
-| 3 | pip 安装运行 + Windows 有 D 盘 | **`D:\dcnew`**（自动创建） |
-| 4 | 兜底 | `~/dcnew` |
+| 3 | 安装版 + Windows 有可写 D 盘 | **`D:\dcnew`**（沿用既有数据） |
+| 4 | 安装版兜底 | `%LOCALAPPDATA%\DongChengNews` |
+| 5 | pip 安装运行 + Windows 有 D 盘 | **`D:\dcnew`**（自动创建） |
+| 6 | 其它 | `~/dcnew` |
 
 - `dcnew status` 会显示当前数据目录；
 - 首次运行会自动把旧位置（如 site-packages 包目录内）已有的
@@ -166,9 +223,27 @@ DongCheng-News/
 │   ├── pipeline.py       # 周期监听 / 窗口拉取 / 断点补爬
 │   ├── health.py         # dcnew doctor 源健康检查（并发探测）
 │   ├── daemon.py         # 后台守护进程（双 fork + PID + 日志）
-│   ├── db.py             # SQLite 存储、URL/标题级去重、状态
+│   ├── db.py             # SQLite 存储、URL/标题级去重、状态与只读查询
 │   ├── exporter.py       # Excel 周报（模板样式）
-│   └── reporter.py       # 终端列表
+│   ├── reporter.py       # 终端列表
+│   └── gui/              # PySide6 桌面界面
+│       ├── __main__.py   # python -m dcnews.gui
+│       ├── main_window.py# 侧边栏、页面栈、系统托盘
+│       ├── app.py        # 设置、线程池、日志桥
+│       ├── theme.py      # 红金主题、QSS、QPainter 图标
+│       ├── widgets.py    # 卡片、统计卡、趋势图、空状态
+│       ├── models.py     # 新闻/数据源表格模型与徽章代理
+│       ├── workers.py    # 监听线程、任务线程池、日志转发
+│       └── pages/        # 概览、新闻库、数据源、运行日志、设置
+├── packaging/            # Windows 打包（PyInstaller + Inno Setup）
+│   ├── build.py          # 一键构建：打包 → 冻结自检 → 安装包
+│   ├── dcnew_gui.spec    # PyInstaller onedir/windowed 配置
+│   ├── dcnew_selftest.py # 冻结包自检
+│   ├── dcnew.iss         # Inno Setup 安装脚本
+│   ├── launcher.py       # 冻结入口（GUI / --selftest）
+│   ├── make_icon.py      # 由 logo 生成 ICO 与向导图
+│   └── 使用说明.txt      # 安装后随程序分发
+├── tests/                # pytest（数据库查询、协作取消）
 ├── data/                 # 运行时自动创建（news.db 等）
 ├── logs/                 # 运行日志（按天轮转，保留 30 天）
 └── exports/              # 周报 Excel 输出目录
@@ -176,6 +251,21 @@ DongCheng-News/
 
 ## 更新记录
 
+- **桌面版 1.0（2026-10-26，Windows 安装包）**：
+  - 新增 PyInstaller 目录包 + Inno Setup 安装包，一键安装、无需 Python 环境；
+  - 冻结版数据目录：优先 `D:\dcnew`，不可写时回落
+    `%LOCALAPPDATA%\DongChengNews`；
+  - 新增冻结自检（依赖、数据库、选择器、GNE、Excel、Qt、CA 证书、可选联网）；
+  - 覆盖升级时，安装程序通过 `--quit` 让托盘中的旧实例安全退出，避免文件占用；
+  - 概览页状态徽标与监听状态同步；界面版本号升至 1.0；
+  - 随包附《使用说明.txt》。
+- **GUI 0.1（2026-10-25，预览版）** 新增 PySide6 桌面界面：
+  - 五个页面（概览 / 新闻库 / 数据源 / 运行日志 / 设置）、系统托盘、
+    关闭最小化、启动/停止监听、补爬启动、立即抓取、周报导出、源体检；
+  - 后端增量保持 CLI 行为不变：只读查询辅助函数、
+    `sources.run_all` / `pipeline.run_cycle` / `run_backfill` /
+    `enrich_pending` 新增可选 `should_stop` 协作取消回调；
+  - 新增 `tests/`（查询过滤、日期兜底、分页、参数化注入、取消钩子）。
 - **CLI-1.0（2026-10-24，发布版）** 精度、去重与工程加固：
   - 精度：修复"景山/石景山"等街道简称误命中；街道全称参与匹配；
     T1 关键词遍历全部出现位置；"区X局"等通用单位别名需文档出现"东城"语境；

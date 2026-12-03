@@ -5,7 +5,7 @@ import re
 import sqlite3
 import hashlib
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import config
 
@@ -44,7 +44,8 @@ def init_db():
             category    TEXT,
             fetched_at  TEXT,
             title_hash  TEXT,
-            enrich_attempts INTEGER DEFAULT 0
+            enrich_attempts INTEGER DEFAULT 0,
+            excluded_from_report INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_pub_date ON news(pub_date);
         CREATE INDEX IF NOT EXISTS idx_source  ON news(source_key);
@@ -52,23 +53,34 @@ def init_db():
             key   TEXT PRIMARY KEY,
             value TEXT
         );
+        CREATE TABLE IF NOT EXISTS body_checks (
+            url_hash TEXT PRIMARY KEY,
+            retry_after TEXT NOT NULL
+        );
         """
     )
-    # 旧库迁移：补列并回填标题去重键
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(news)")}
-    if "title_hash" not in cols:
-        conn.execute("ALTER TABLE news ADD COLUMN title_hash TEXT")
-    if "enrich_attempts" not in cols:
-        conn.execute(
-            "ALTER TABLE news ADD COLUMN enrich_attempts INTEGER DEFAULT 0")
-    rows = conn.execute(
-        "SELECT id, title, media FROM news "
-        "WHERE title_hash IS NULL OR title_hash = ''").fetchall()
-    for r in rows:
-        conn.execute("UPDATE news SET title_hash=? WHERE id=?",
-                     (title_key(r["title"], r["media"]), r["id"]))
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_title_hash ON news(title_hash)")
-    conn.commit()
+    # 序列化旧库迁移，避免多个入口同时给同一张表加列。
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(news)")}
+        if "title_hash" not in cols:
+            conn.execute("ALTER TABLE news ADD COLUMN title_hash TEXT")
+        if "enrich_attempts" not in cols:
+            conn.execute(
+                "ALTER TABLE news ADD COLUMN enrich_attempts INTEGER DEFAULT 0")
+        if "excluded_from_report" not in cols:
+            conn.execute("ALTER TABLE news ADD COLUMN excluded_from_report "
+                         "INTEGER NOT NULL DEFAULT 0")
+            conn.execute("UPDATE news SET enrich_attempts=0 "
+                         "WHERE pub_date IS NULL OR pub_date=''")
+        rows = conn.execute(
+            "SELECT id, title, media FROM news "
+            "WHERE title_hash IS NULL OR title_hash = ''").fetchall()
+        conn.executemany(
+            "UPDATE news SET title_hash=? WHERE id=?",
+            ((title_key(row["title"], row["media"]), row["id"]) for row in rows),
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_title_hash ON news(title_hash)")
 
 
 def url_key(url: str) -> str:
@@ -83,7 +95,7 @@ def normalize_title(title: str) -> str:
 
 
 def title_key(title: str, media: str) -> str:
-    """标题去重键：同一媒体 + 同一标题视为同一条稿件。
+    """供同媒体、同标题、同发布日期的稿件去重。
 
     聚合源与电子报常出现同一稿件对应多个 URL（PC/移动版），
     仅按 URL 去重会漏；跨媒体同题仍保留，因为发稿统计需要分别计数。
@@ -101,29 +113,28 @@ def insert_news(item: dict) -> bool:
     conn = get_conn()
     h = url_key(item.get("url", ""))
     h2 = title_key(item.get("title", ""), item.get("media", ""))
-    # 同媒体同题：URL 不同也视为重复（PC/移动版、聚合源多链接）
-    if conn.execute(
-            "SELECT 1 FROM news WHERE title_hash=? LIMIT 1", (h2,)
-    ).fetchone():
-        return False
+    pub_date = item.get("pub_date") or ""
     cur = conn.execute(
         """
         INSERT OR IGNORE INTO news
         (url_hash, url, title, media, source_key, pub_date, pub_time,
          summary, keyword, match_level, units, category, fetched_at,
          title_hash)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
+        WHERE ? = '' OR NOT EXISTS (
+            SELECT 1 FROM news WHERE title_hash=? AND pub_date=?
+        )
         """,
         (
             h, item.get("url", ""), item.get("title", ""),
             item.get("media", ""), item.get("source_key", ""),
-            item.get("pub_date", ""), item.get("pub_time", ""),
+            pub_date, item.get("pub_time", ""),
             item.get("summary", ""), item.get("keyword", ""),
             int(item.get("match_level", 0)),
             "、".join(item.get("units", []) or []),
             item.get("category", ""),
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            h2,
+            h2, pub_date, h2, pub_date,
         ),
     )
     conn.commit()
@@ -136,6 +147,36 @@ def exists_news(url: str) -> bool:
         "SELECT 1 FROM news WHERE url_hash=?", (url_key(url),)
     ).fetchone()
     return row is not None
+
+
+def should_check_body(url: str) -> bool:
+    key = url_key(url)
+    return get_conn().execute(
+        "SELECT 1 FROM news WHERE url_hash=? UNION ALL "
+        "SELECT 1 FROM body_checks WHERE url_hash=? AND retry_after>? LIMIT 1",
+        (key, key, datetime.now().isoformat()),
+    ).fetchone() is None
+
+
+def remember_body_checks(unmatched, unavailable):
+    if not unmatched and not unavailable:
+        return
+    conn = get_conn()
+    now = datetime.now()
+    with conn:
+        conn.execute("DELETE FROM body_checks WHERE retry_after<=?", (now.isoformat(),))
+        for urls, wait in ((unmatched, timedelta(days=config.BODY_SCAN_CACHE_DAYS)),
+                           (unavailable, timedelta(hours=1))):
+            retry_after = (now + wait).isoformat()
+            conn.executemany("INSERT OR REPLACE INTO body_checks VALUES (?,?)",
+                             ((url_key(url), retry_after) for url in urls))
+
+
+def set_report_excluded(news_id, excluded):
+    conn = get_conn()
+    conn.execute("UPDATE news SET excluded_from_report=? WHERE id=?",
+                 (int(excluded), news_id))
+    conn.commit()
 
 
 def count_news() -> int:
@@ -248,6 +289,120 @@ def query_no_date():
         "SELECT * FROM news WHERE pub_date='' OR pub_date IS NULL "
         "ORDER BY id DESC"
     ).fetchall()
+
+
+# ---------------- GUI 查询辅助 ----------------
+# 无发布日期的条目按抓取日期归档，与 exporter 的口径保持一致。
+_ORDER_EXPR = "COALESCE(NULLIF(pub_time,''), NULLIF(pub_date,''), fetched_at) DESC, id DESC"
+
+
+def _news_where(text="", *, date_from=None, date_to=None, media=None,
+                level=None, report_only=False) -> tuple:
+    """构造筛选条件；片段全部来自固定字符串，值走参数绑定。"""
+    clauses, params = [], []
+    if text:
+        like = f"%{text.strip()}%"
+        clauses.append("(title LIKE ? OR summary LIKE ? OR units LIKE ? "
+                       "OR media LIKE ?)")
+        params.extend([like, like, like, like])
+    if report_only:
+        clauses.append("excluded_from_report = 0")
+        clauses.append("NULLIF(pub_date, '') IS NOT NULL")
+    if date_from:
+        clauses.append("pub_date >= ?")
+        params.append(date_from)
+    if date_to:
+        clauses.append("pub_date <= ?")
+        params.append(date_to)
+    if media:
+        clauses.append("media = ?")
+        params.append(media)
+    if level:
+        clauses.append("match_level = ?")
+        params.append(int(level))
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where, params
+
+
+def report_rows(date_from, date_to, *, text="", media=None, level=None):
+    where, params = _news_where(
+        text, date_from=date_from, date_to=date_to, media=media,
+        level=level, report_only=True)
+    return [dict(row) for row in get_conn().execute(
+        f"SELECT * FROM news{where} ORDER BY pub_date, media, title, id", params)]
+
+
+def search_news(text="", *, date_from=None, date_to=None, media=None,
+                level=None, limit=100, offset=0) -> list:
+    """按条件分页查询新闻，返回 dict 列表（可跨线程安全传递）。"""
+    where, params = _news_where(
+        text, date_from=date_from, date_to=date_to, media=media, level=level)
+    rows = get_conn().execute(
+        f"SELECT * FROM news{where} ORDER BY {_ORDER_EXPR} LIMIT ? OFFSET ?",
+        (*params, max(1, int(limit)), max(0, int(offset))),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def search_news_count(text="", *, date_from=None, date_to=None, media=None,
+                      level=None) -> int:
+    where, params = _news_where(
+        text, date_from=date_from, date_to=date_to, media=media, level=level)
+    row = get_conn().execute(
+        f"SELECT COUNT(*) c FROM news{where}", params).fetchone()
+    return int(row["c"]) if row else 0
+
+
+def daily_counts(days=7) -> list:
+    """最近 days 天（含今日）的每日条数，升序；不补零。"""
+    today = datetime.now().date()
+    d_from = (today - timedelta(days=max(1, days) - 1)).strftime("%Y-%m-%d")
+    d_to = today.strftime("%Y-%m-%d")
+    rows = get_conn().execute(
+        f"""
+        SELECT pub_date AS day, COUNT(*) AS c
+        FROM news
+        WHERE pub_date BETWEEN ? AND ?
+        GROUP BY day
+        ORDER BY day ASC
+        """,
+        (d_from, d_to),
+    ).fetchall()
+    return [{"day": r["day"], "count": int(r["c"])}
+            for r in rows if r["day"]]
+
+
+def dashboard_stats() -> dict:
+    """概览页统计：总量、今日、近 7 天、覆盖媒体数。"""
+    conn = get_conn()
+    today = datetime.now().date()
+    d_today = today.strftime("%Y-%m-%d")
+    d_week = (today - timedelta(days=6)).strftime("%Y-%m-%d")
+    row = conn.execute(
+        f"""
+        SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN pub_date = ? THEN 1 ELSE 0 END) AS today,
+          SUM(CASE WHEN pub_date BETWEEN ? AND ? THEN 1 ELSE 0 END) AS week,
+          COUNT(DISTINCT NULLIF(media,'')) AS media_count
+        FROM news
+        """,
+        (d_today, d_week, d_today),
+    ).fetchone()
+    return {
+        "total": int(row["total"] or 0),
+        "today": int(row["today"] or 0),
+        "week": int(row["week"] or 0),
+        "media_count": int(row["media_count"] or 0),
+    }
+
+
+def distinct_media() -> list:
+    rows = get_conn().execute(
+        "SELECT DISTINCT media FROM news "
+        "WHERE media IS NOT NULL AND media != '' ORDER BY media"
+    ).fetchall()
+    return [r["media"] for r in rows]
 
 
 def reset_conn():

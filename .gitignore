@@ -9,6 +9,10 @@ build/
 dist/
 *.egg-info/
 *.whl
+build_tools/
+packaging/assets/app.ico
+packaging/assets/wizard.png
+packaging/assets/wizard_small.png
 
 # 本地配置
 .claude/settings.local.json

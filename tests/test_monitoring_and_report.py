@@ -1,0 +1,194 @@
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+import pytest
+from openpyxl import load_workbook
+from scrapling import Selector
+
+from dcnews import config, db, enrich, exporter, health, net, pipeline, sources
+
+
+def _item(url, title, day="", source="test"):
+    return sources._mk(url, title, "测试媒体", day, day, "", source)
+
+
+def _article_page(fragment):
+    html = f"<html><body><article>{fragment}</article></body></html>"
+    page = Selector(content=html)
+    return SimpleNamespace(
+        html_content=html, css=page.css, get_all_text=page.get_all_text,
+    )
+
+
+class NoResponse(sources.ListSource):
+    key = "offline"
+    pages = ("https://example.com/offline",)
+
+    def _get(self, url):
+        return None
+
+
+class Empty(sources.ListSource):
+    key = "empty"
+    pages = ("https://example.com/empty",)
+
+    def _get(self, url):
+        return Selector(content="<html><p>没有新稿件</p></html>")
+
+
+def test_failed_requests_do_not_refresh_monitor_checkpoint(monkeypatch, fresh_db):
+    previous = "2026-01-01 12:00:00"
+    fresh_db.set_state("last_heartbeat", previous)
+    monkeypatch.setattr(sources, "ALL_SOURCES", [NoResponse()])
+    result = pipeline.run_cycle()
+    assert (result["complete"], result["failed"], result["heartbeat"]) == (0, 1, "")
+    assert fresh_db.get_state("last_heartbeat") == previous
+
+    monkeypatch.setattr(sources, "ALL_SOURCES", [NoResponse(), Empty()])
+    results, summary = health.check_all()
+    assert (summary["alive"], summary["degraded"], summary["failed"]) == (1, 1, 1)
+    assert {r["key"]: r["count"] for r in results} == {"offline": -1, "empty": 0}
+
+
+def test_partial_request_failure_preserves_candidates(monkeypatch):
+    ok = Selector(content='<a href="/news/article.html">北京东城区举办文化活动</a>')
+    ok.status = 200
+    failed = SimpleNamespace(status=503)
+    monkeypatch.setattr(net, "get_fetcher", lambda: SimpleNamespace(
+        get=lambda url, **_kwargs: ok if url.endswith("ok") else failed))
+    monkeypatch.setattr(net.time, "sleep", lambda _seconds: None)
+
+    class Mixed(sources.ListSource):
+        key = "mixed"
+        media = "测试媒体"
+        domain = "example.com"
+        pages = ("https://example.com/ok", "https://example.com/offline")
+
+    items, outcome = sources.collect_source(Mixed())
+    assert len(items) == 1
+    assert outcome["partial"]
+    assert "HTTP 503" in outcome["error"]
+
+
+@pytest.mark.parametrize("fragment", [
+    "<h1>测试稿件</h1><p>发布日期：2026-10-22 09:30</p>",
+    "<h1>测试稿件</h1><time datetime='2026-10-22T09:30:00+08:00'></time>",
+    "<h1>测试稿件</h1><p>2026-10-22 09:30 来源：测试媒体</p>",
+])
+def test_article_dates_without_meta(monkeypatch, fragment):
+    monkeypatch.setattr(net, "fetch_page", lambda *_args, **_kwargs: _article_page(fragment))
+    result = enrich.enrich_article("https://example.com/article", "测试稿件")
+    assert result["pub_time"] == "2026-10-22 09:30"
+
+
+def test_body_only_match_and_no_repeat_for_unmatched(monkeypatch, fresh_db):
+    today = date.today().isoformat()
+    items = [_item(f"https://example.com/{n}", "居民服务方案公布") for n in (1, 2)]
+    checked = []
+
+    def fetch(url, *_args, **_kwargs):
+        checked.append(url)
+        text = "北京市东城区公布了居民服务方案。" if url.endswith("/2") else "居民服务方案已经公布。"
+        return _article_page(f"<p>发布时间：{today}</p><p>{text}</p>")
+
+    monkeypatch.setattr(net, "fetch_page", fetch)
+    monkeypatch.setattr(sources, "run_all", lambda **_kwargs: (
+        items, {"test": {"count": 2, "partial": False, "error": ""}}))
+    assert pipeline.run_cycle()["new"] == 1
+    assert pipeline.run_cycle()["new"] == 0
+    assert len(checked) == 2
+    [article] = fresh_db.search_news()
+    assert article["url"].endswith("/2")
+    assert article["pub_date"] == today
+
+
+def test_backfill_limit_report_and_resume(monkeypatch, fresh_db):
+    today = date.today()
+    first = (today - timedelta(days=220)).isoformat()
+    monkeypatch.setattr(sources, "ALL_SOURCES", [Empty()])
+    fresh_db.set_state("last_heartbeat",
+                       (datetime.now() - timedelta(days=2)).isoformat(sep=" ", timespec="seconds"))
+    assert pipeline.detect_interrupt()[0]
+    report = pipeline.resume_backfill(first, should_stop=lambda: True)
+    assert report["cancelled"] and report["clipped"]
+    assert fresh_db.get_state("pending_backfill") == first
+    report = pipeline.resume_backfill(today.isoformat())
+    assert report["date_from"] == (today - timedelta(days=config.MAX_BACKFILL_DAYS - 1)).isoformat()
+    assert report["sources"]["empty"]["mode"] == "当前入口页"
+    assert fresh_db.get_state("pending_backfill") == ""
+    assert len(sources.ChinanewsScroll()._pages_for(first, today.isoformat())) == config.MAX_BACKFILL_DAYS
+
+
+def test_cross_day_title_and_reviewed_filtered_export(fresh_db):
+    today = date.today()
+    old = (today - timedelta(days=12)).isoformat()
+    title = "东城区公告"
+    assert fresh_db.insert_news(_item("https://example.com/old", title, old))
+    assert fresh_db.insert_news(_item("https://example.com/new", title, today.isoformat()))
+    assert not fresh_db.insert_news(_item("https://example.com/dup", title, today.isoformat()))
+    assert fresh_db.insert_news(_item("https://example.com/undated", "无日期"))
+    assert fresh_db.insert_news(_item("https://example.com/skip", "待复核稿件", old))
+    [skip] = fresh_db.search_news("待复核")
+    fresh_db.set_report_excluded(skip["id"], True)
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "report.xlsx"
+        assert exporter.export_range(old, old, out_path=path, quiet=True) == path
+        workbook = load_workbook(path, read_only=True)
+        try:
+            rows = list(workbook.active.values)
+            assert len(rows) == 3
+            assert rows[2][3] == title
+        finally:
+            workbook.close()
+    assert exporter.export_range(text="无日期", quiet=True) is None
+    assert exporter.export_range(media="其他媒体", quiet=True) is None
+    fresh_db.set_report_excluded(skip["id"], False)
+    assert len(db.report_rows(old, old)) == 2
+
+
+def test_desktop_restart_resumes_backfill_and_can_exit(monkeypatch, fresh_db):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    qt = pytest.importorskip("PySide6.QtCore")
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    from dcnews.gui.app import AppContext
+    from dcnews.gui.main_window import MainWindow
+
+    app = widgets.QApplication.instance() or widgets.QApplication([])
+    with TemporaryDirectory() as directory:
+        ctx = AppContext()
+        ctx.settings = qt.QSettings(
+            str(Path(directory) / "gui.ini"), qt.QSettings.Format.IniFormat)
+        ctx.remember_monitoring(True)
+        old = datetime.now() - timedelta(days=2)
+        fresh_db.set_state("last_heartbeat", old.isoformat(sep=" ", timespec="seconds"))
+        monkeypatch.setattr(sources, "ALL_SOURCES", [NoResponse()])
+        window = MainWindow(ctx)
+        window.show()
+        cycles = []
+
+        def stop_after_cycle(result):
+            cycles.append(result)
+            qt.QTimer.singleShot(0, window.quit_app)
+
+        ctx.monitor.cycle_finished.connect(stop_after_cycle)
+        app.aboutToQuit.connect(window.shutdown)
+        timeout = qt.QTimer()
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(lambda: app.exit(98))
+        timeout.start(5000)
+        qt.QTimer.singleShot(0, window.resume_monitoring)
+        try:
+            assert app.exec() == 0
+            assert cycles[0]["failed"] == 1
+            dashboard = window._pages["dashboard"]
+            assert dashboard._backfill_report["date_from"] == old.date().isoformat()
+            assert "均未成功" in dashboard._note.text()
+            assert window._shutdown_done
+            assert fresh_db.get_state("pending_backfill") == old.date().isoformat()
+        finally:
+            timeout.stop()
+            app.aboutToQuit.disconnect(window.shutdown)
+            window.shutdown()

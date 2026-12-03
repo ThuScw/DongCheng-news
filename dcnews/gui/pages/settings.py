@@ -1,0 +1,129 @@
+# -*- coding: utf-8 -*-
+"""设置页：路径、抓取参数与关于信息。"""
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QPushButton,
+                               QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
+
+from ... import config
+from .. import GUI_VERSION
+from ..app import open_path
+from ..widgets import Card, InfoRow, PageHeader, SectionTitle
+
+CLI_VERSION = "1.0"
+
+
+class _PathRow(QWidget):
+    """只读路径行：值可选中复制，过长时让出空间，按钮始终保持完整。"""
+
+    def __init__(self, label, path, open_target, parent=None):
+        super().__init__(parent)
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(12)
+        name = QLabel(label)
+        name.setObjectName("Muted")
+        name.setFixedWidth(96)
+        h.addWidget(name)
+        value = QLineEdit(path)
+        value.setObjectName("PathValue")
+        value.setReadOnly(True)
+        value.setCursorPosition(0)
+        value.setToolTip(path)
+        value.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        h.addWidget(value, 1)
+        btn = QPushButton("打开")
+        btn.setObjectName("Mini")
+        btn.setFixedWidth(60)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setToolTip(f"在文件管理器中打开：{open_target}")
+        btn.clicked.connect(lambda: open_path(open_target))
+        h.addWidget(btn)
+
+
+class SettingsPage(QWidget):
+    def __init__(self, ctx, parent=None):
+        super().__init__(parent)
+        self.setObjectName("PageBody")
+        self.ctx = ctx
+        self._build()
+
+    def _build(self):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(16)
+
+        lay.addWidget(PageHeader("设置", "本地数据位置与抓取参数"))
+        lay.addWidget(self._build_paths_card())
+        lay.addWidget(self._build_crawl_card())
+        lay.addWidget(self._build_about_card())
+        lay.addStretch(1)
+
+    def _build_paths_card(self):
+        card = Card()
+        card.body.addWidget(SectionTitle("数据位置"))
+        rows = (
+            ("主目录", config.HOME, config.HOME),
+            ("数据库", config.DB_PATH, config.DATA_DIR),
+            ("日志文件", config.LOG_PATH, config.LOG_DIR),
+            ("导出目录", config.EXPORT_DIR, config.EXPORT_DIR),
+        )
+        for label, path, target in rows:
+            card.body.addWidget(_PathRow(label, path, target))
+        note = QLabel("可通过环境变量 DCNEW_HOME 指定其他数据目录，重启后生效。")
+        note.setObjectName("Faint")
+        note.setWordWrap(True)
+        card.body.addWidget(note)
+        return card
+
+    def _build_crawl_card(self):
+        card = Card()
+        card.body.addWidget(SectionTitle("抓取设置"))
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(12)
+        label = QLabel("轮询间隔")
+        label.setObjectName("Muted")
+        label.setFixedWidth(96)
+        h.addWidget(label)
+        self._spin = QSpinBox()
+        self._spin.setRange(5, 120)
+        self._spin.setSuffix(" 分钟")
+        self._spin.setValue(self.ctx.interval_min())
+        self._spin.setFixedWidth(120)
+        self._spin.valueChanged.connect(self.ctx.set_interval_min)
+        h.addWidget(self._spin)
+        self._interval_hint = QLabel(
+            "修改后对下一次启动的监听生效；当前监听不受影响。")
+        self._interval_hint.setObjectName("Faint")
+        h.addWidget(self._interval_hint)
+        h.addStretch(1)
+        card.body.addWidget(row)
+
+        info = InfoRow(
+            "回溯上限",
+            f"最多 {config.MAX_BACKFILL_DAYS} 天（防止日志丢失后无限回溯）")
+        card.body.addWidget(info)
+        info2 = InfoRow(
+            "富化策略",
+            "GNE 正文抽取；单篇最多 "
+            f"{config.ENRICH_MAX_ATTEMPTS} 次尝试，失败不阻塞下一轮")
+        card.body.addWidget(info2)
+        return card
+
+    def _build_about_card(self):
+        card = Card()
+        card.body.addWidget(SectionTitle("关于"))
+        card.body.addWidget(InfoRow("界面版本", GUI_VERSION))
+        card.body.addWidget(InfoRow("命令行版本", CLI_VERSION))
+        card.body.addWidget(InfoRow(
+            "数据来源",
+            "57 个注册源，覆盖检索、列表与电子报三类采集方式"))
+        card.body.addWidget(InfoRow(
+            "技术栈", "PySide6 · Scrapling · GNE · SQLite · openpyxl"))
+        note = QLabel("所有数据保存在本机，程序不会上传抓取内容。"
+                      "请遵守来源网站的访问条款。")
+        note.setObjectName("Faint")
+        note.setWordWrap(True)
+        card.body.addWidget(note)
+        return card

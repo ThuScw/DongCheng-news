@@ -339,6 +339,9 @@ class BaiduSearch:
             page = net.fetch_page_decoded(url, encoding="utf-8", retries=1)
             if page is None:
                 continue
+            if "百度安全验证" in page.html_content:
+                net.record_request("百度资讯返回安全验证页", replace_success=True)
+                continue
             blocks = page.css("div.result-op")
             if blocks:
                 for blk in blocks:
@@ -533,10 +536,18 @@ class ListSource:
         return net.fetch_page(page_url)
 
     def fetch(self, date_from=None, date_to=None):
+        return self._fetch_pages(self.pages, date_from, date_to)
+
+    def _fetch_pages(self, pages, date_from=None, date_to=None):
         items, seen = [], set()
-        for page_url in self.pages:
+        for page_url in pages:
+            if net.request_cancelled():
+                break
+            before = net.request_error_count()
             page = self._get(page_url)
             if page is None:
+                if net.request_error_count() == before and not net.request_cancelled():
+                    net.record_request(f"入口页无响应：{page_url}")
                 continue
             for a in page.css("a"):
                 href = (a.attrib.get("href") or "").strip()
@@ -572,6 +583,7 @@ class ChinanewsScroll(ListSource):
         if date_from:
             d0 = datetime.strptime(date_from, "%Y-%m-%d")
             d1 = datetime.strptime(date_to, "%Y-%m-%d")
+            d0 = max(d0, d1 - timedelta(days=config.MAX_BACKFILL_DAYS - 1))
             while d0 <= d1:
                 days.append(d0)
                 d0 += timedelta(days=1)
@@ -582,9 +594,9 @@ class ChinanewsScroll(ListSource):
                 for d in days]
 
     def fetch(self, date_from=None, date_to=None):
-        self.pages = self._pages_for(date_from, date_to or
-                                     datetime.now().strftime("%Y-%m-%d"))
-        return super().fetch(None, None)
+        pages = self._pages_for(date_from, date_to or
+                                datetime.now().strftime("%Y-%m-%d"))
+        return self._fetch_pages(pages)
 
     def search(self, date_from=None, date_to=None):
         return self.fetch(date_from, date_to)
@@ -598,27 +610,6 @@ class BjdcGov(ListSource):
     domain = "bjdc.gov.cn"
     art = re.compile(r"\.(?:s)?html?$|art/\d+")
 
-    def fetch(self, date_from=None, date_to=None):
-        # DNS 预检（结果缓存），不可达时静默跳过，避免重试噪音
-        import socket
-        ok = getattr(BjdcGov, "_dns_ok", None)
-        if ok is None:
-            try:
-                socket.getaddrinfo("www.bjdc.gov.cn", 443,
-                                   proto=socket.IPPROTO_TCP)
-                ok = True
-            except Exception:
-                ok = False
-                import logging
-                logging.getLogger("dcnews").warning(
-                    "bjdc_gov: www.bjdc.gov.cn 当前网络不可达，"
-                    "本周期跳过（境内网络下自动恢复）")
-            BjdcGov._dns_ok = ok
-        if not ok:
-            return []
-        return super().fetch(date_from, date_to)
-
-
 class MzyfzSource(ListSource):
     """民主与法制网：站点为 GBK 编码，使用 requests 手动解码。"""
     key = "mzyfz"
@@ -627,17 +618,13 @@ class MzyfzSource(ListSource):
     domain = "mzyfz.com"
 
     def fetch(self, date_from=None, date_to=None):
-        import requests
         items, seen = [], set()
         for page_url in self.pages:
-            try:
-                r = net.get_session().get(page_url, timeout=config.HTTP_TIMEOUT)
-                r.encoding = "gb18030"
-                t = r.text
-            except Exception:
+            page = net.fetch_page_decoded(page_url)
+            if page is None:
                 continue
             for m in re.finditer(
-                    r'<a[^>]+href="([^"]+)"[^>]*>([^<]{8,80})', t):
+                    r'<a[^>]+href="([^"]+)"[^>]*>([^<]{8,80})', page.html_content):
                 href, raw = m.group(1), m.group(2)
                 url = _abs(page_url, href)
                 title = _clean_title(raw)
@@ -648,6 +635,8 @@ class MzyfzSource(ListSource):
                 seen.add(url)
                 d, tm = parse_date_from_url(url)
                 if date_from and d and d < date_from:
+                    continue
+                if date_to and d and d > date_to:
                     continue
                 items.append(_mk(url, title, self.media, d, tm, "", self.key))
         return items
@@ -1092,6 +1081,7 @@ class BjdEpaperSource:
         ck = (self.key, d.strftime("%Y%m%d"))
         if ck in BjdEpaperSource._cache:
             return BjdEpaperSource._cache[ck]
+        before = net.request_error_count()
         url = self._edition_url(d)
         html, _ = net.fetch_page_with_referer(url)
         if not html or len(html) < 2000:
@@ -1120,7 +1110,7 @@ class BjdEpaperSource:
                         previews += 1
                 items.append(_mk(art_url, title, self.media, date_s, date_s,
                                  summary, self.key))
-        if items:
+        if items and not net.request_cancelled() and net.request_error_count() == before:
             BjdEpaperSource._cache[ck] = items
         return items
 
@@ -1145,10 +1135,9 @@ class BjdEpaperSource:
         d0 = datetime.strptime(date_from, "%Y-%m-%d")
         d1 = datetime.strptime(date_to or datetime.now().strftime("%Y-%m-%d"),
                                "%Y-%m-%d")
-        if (d1 - d0).days > max_days:
-            d0 = d1 - timedelta(days=max_days)
+        d0 = max(d0, d1 - timedelta(days=max_days - 1))
         out, seen = [], set()
-        while d0 <= d1:
+        while d0 <= d1 and not net.request_cancelled():
             for it in self._edition(d0):
                 if it["url"] not in seen:
                     seen.add(it["url"])
@@ -1220,6 +1209,7 @@ class _NodeEpaperSource:
         ck = (self.key, d.strftime("%Y%m%d"))
         if ck in _NodeEpaperSource._cache:
             return _NodeEpaperSource._cache[ck]
+        before = net.request_error_count()
         items, _, navs = self._node(d, 1)
         all_items = list(items)
         for nn in navs:
@@ -1234,7 +1224,8 @@ class _NodeEpaperSource:
                 seen.add(it["url"])
                 uniq.append(it)
         # 历史日期（含休刊）直接缓存；当日版未上线不缓存，下周期重试
-        if uniq or d.date() < datetime.now().date():
+        if (not net.request_cancelled() and net.request_error_count() == before
+                and (uniq or d.date() < datetime.now().date())):
             _NodeEpaperSource._cache[ck] = uniq
         return uniq
 
@@ -1257,10 +1248,9 @@ class _NodeEpaperSource:
         d0 = datetime.strptime(date_from, "%Y-%m-%d")
         d1 = datetime.strptime(date_to or datetime.now().strftime("%Y-%m-%d"),
                                "%Y-%m-%d")
-        if (d1 - d0).days > max_days:
-            d0 = d1 - timedelta(days=max_days)
+        d0 = max(d0, d1 - timedelta(days=max_days - 1))
         out = []
-        while d0 <= d1:
+        while d0 <= d1 and not net.request_cancelled():
             out.extend(self._edition(d0))
             d0 += timedelta(days=1)
         return out
@@ -1336,44 +1326,82 @@ BEIJING_MEDIA_KEYS = {"people", "xinhua", "qianlong", "bjnews", "bjdc_gov",
                       "takefoto"}
 
 
-def run_all(date_from=None, date_to=None):
-    """执行一轮抓取：返回 (候选条目列表, 每源统计 dict)。"""
-    out, stats = [], {}
-    for src in ALL_SOURCES:
+# 检索/聚合源的展示媒体名（类上没有 media 属性）
+_SEARCH_MEDIA = {
+    "cctv": "央视网", "chinadaily": "中国日报", "thepaper": "澎湃新闻",
+    "baidu": "百度资讯", "toutiao": "今日头条",
+}
+
+
+def source_catalog() -> list:
+    """返回全部源的静态目录，供 GUI 展示（不发起网络请求）。"""
+    catalog = []
+    groups = (("search", SEARCH_SOURCES), ("list", LIST_SOURCES),
+              ("epaper", EPAPER_SOURCES))
+    for kind, srcs in groups:
+        for src in srcs:
+            media = (getattr(src, "media", "")
+                     or getattr(src, "default_media", "")
+                     or _SEARCH_MEDIA.get(src.key, src.key))
+            catalog.append({"key": src.key, "media": media, "kind": kind})
+    return catalog
+
+
+def collect_source(src, date_from=None, date_to=None, should_stop=None,
+                   *, max_pages=None):
+    """Return candidate items and the outcome of this source invocation."""
+    with net.source_requests(should_stop) as requests:
         try:
             if hasattr(src, "search"):
-                items = src.search(date_from, date_to)
+                options = {"max_pages": max_pages} if max_pages is not None else {}
+                items = src.search(date_from, date_to, **options)
             else:
                 items = src.fetch(date_from, date_to)
-            stats[src.key] = len(items)
-            out.extend(items)
-        except Exception as e:
-            stats[src.key] = f"ERR:{type(e).__name__}"
+        except Exception as exc:
+            return [], {"count": 0, "error": f"{type(exc).__name__}: {exc}",
+                        "partial": False}
+    errors = requests["errors"]
+    error = f"{len(errors)} 个请求失败，首个错误：{errors[0]}" if errors else ""
+    return items, {"count": len(items), "error": error,
+                   "partial": bool(errors and (requests["ok"] or items))}
+
+
+def run_all(date_from=None, date_to=None, should_stop=None):
+    """执行一轮抓取：返回 (候选条目列表, 每源统计 dict)。
+
+    should_stop：可选回调，返回 True 时在进入下一个源前提前结束。
+    """
+    out, stats = [], {}
+    for src in ALL_SOURCES:
+        if should_stop and should_stop():
+            break
+        items, stats[src.key] = collect_source(src, date_from, date_to, should_stop)
+        out.extend(items)
     return out, stats
 
 
-def run_all_list_only(date_from=None, date_to=None):
+def run_all_list_only(date_from=None, date_to=None, should_stop=None):
     """仅执行列表型数据源（补爬时的近端补齐）。"""
     out, stats = [], {}
     for src in LIST_SOURCES:
+        if should_stop and should_stop():
+            break
         if isinstance(src, ChinanewsScroll):
             continue  # 滚动源已在补爬流程单独处理
-        try:
-            items = src.fetch(date_from, date_to)
-            stats[src.key] = len(items)
-            out.extend(items)
-        except Exception as e:
-            stats[src.key] = f"ERR:{type(e).__name__}"
+        items, stats[src.key] = collect_source(src, date_from, date_to, should_stop)
+        out.extend(items)
     return out, stats
 
 
-def filter_dongcheng(items):
+def filter_dongcheng(items, *, include_body=False):
     """按东城区关键词甄别。返回 (命中列表, 命中统计)。"""
     hits = []
     per_source = {}
     for it in items:
-        ok, kw, level = is_dongcheng(it.get("title", ""),
-                                     it.get("summary", ""),
+        summary = it.get("summary", "")
+        if include_body:
+            summary = f"{summary} {it.get('content', '')}"
+        ok, kw, level = is_dongcheng(it.get("title", ""), summary,
                                      it.get("source_key", ""),
                                      BEIJING_MEDIA_KEYS,
                                      trusted=it.get("source_key", "")

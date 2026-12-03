@@ -163,8 +163,8 @@ def _run_loop(interval_min, backfill_from=None, note=""):
     # 补爬（指定起点 > 中断区间 > 无）
     if backfill_from:
         try:
-            added = pipeline.run_backfill(backfill_from)
-            log.info("启动补爬完成 from=%s added=%d", backfill_from, added)
+            report = pipeline.resume_backfill(backfill_from)
+            log.info("启动补爬结束 from=%s added=%d", backfill_from, report["new"])
         except Exception:
             log.exception("启动补爬失败")
 
@@ -177,10 +177,7 @@ def _run_loop(interval_min, backfill_from=None, note=""):
                      cycle, r["new"], r["dup"], r["total"])
         except Exception:
             log.exception("周期 %d 执行异常，将继续重试", cycle)
-        # 心跳即使失败也刷新（表示进程存活）
         db.set_state("pid", str(os.getpid()))
-        db.set_state("last_heartbeat",
-                     datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         # 间隔内分段休眠：响应信号（Unix）与 pidfile 消失（优雅停止）
         stop_requested = False
         slept = 0

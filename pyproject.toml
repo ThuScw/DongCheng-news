@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dcnew"
 version = "1.0"
-description = "北京市东城区新闻监测爬取 CLI（Scrapling + GNE，注册 57 个数据源）"
+description = "北京市东城区新闻监测（桌面版 + CLI，Scrapling + GNE，注册 57 个数据源）"
 requires-python = ">=3.9"
 dependencies = [
     "scrapling>=0.5",
@@ -18,8 +18,15 @@ dependencies = [
     "browserforge>=1.0",
 ]
 
+[project.optional-dependencies]
+gui = ["PySide6>=6.8,<7"]
+
 [project.scripts]
 dcnew = "dcnews.cli:main"
+dcnew-gui = "dcnews.gui.__main__:main"
 
 [tool.setuptools]
-packages = ["dcnews"]
+packages = ["dcnews", "dcnews.gui", "dcnews.gui.pages"]
+
+[tool.setuptools.package-data]
+"dcnews.gui" = ["assets/*.png"]

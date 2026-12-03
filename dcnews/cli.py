@@ -106,7 +106,9 @@ def main(argv=None):
         print(f"本轮完成：候选甄别后新增 {r['new']} 条"
               f"（重复 {r['dup']}），详情富化 {r['enriched']} 条，"
               f"库内累计 {r['total']} 条。")
-        return 0
+        print(f"数据源：成功 {r['complete']}，部分失败 {r['partial']}，"
+              f"失败 {r['failed']}。")
+        return 1 if r["failed"] or r["partial"] else 0
 
     if args.cmd == "download":
         from . import db
@@ -133,7 +135,7 @@ def main(argv=None):
         results, summary = check_all(
             window_days=max(1, min(args.days, 30)))
         print(format_report(results, summary))
-        return 1 if summary["failed"] else 0
+        return 1 if summary["failed"] or summary["partial"] else 0
 
     return 0
 

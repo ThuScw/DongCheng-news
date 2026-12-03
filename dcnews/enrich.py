@@ -5,16 +5,22 @@
 https://github.com/GeneralNewsExtractor/GeneralNewsExtractor）。
 """
 import re
+import logging
+import threading
+from itertools import islice
 from datetime import datetime
 
 from . import config, db, net
 from .keywords import match_units, match_category
 
+log = logging.getLogger("dcnews")
+
 try:
     from gne import GeneralNewsExtractor
-    _gne = GeneralNewsExtractor()
 except Exception:  # GNE 未安装时降级为纯文本提取
-    _gne = None
+    GeneralNewsExtractor = None
+
+_local = threading.local()
 
 
 DATE_PATTERNS = [
@@ -39,7 +45,7 @@ def extract_datetime(text: str):
             except ValueError:
                 continue
             date_s = dt.strftime("%Y-%m-%d")
-            if hh is not None and 0 <= hh <= 23:
+            if hh is not None and 0 <= hh <= 23 and 0 <= mi <= 59:
                 time_s = f"{date_s} {hh:02d}:{mi:02d}"
             else:
                 time_s = date_s
@@ -121,34 +127,47 @@ def enrich_article(url: str, title: str, summary: str = ""):
         text_all = page.get_all_text() or ""
 
     # 1) 时间：meta 标签优先，其次全文正则，再次 URL
-    d_t = ("", "")
-    meta_date = ""
+    d_t = (None, None)
     for meta in page.css("meta"):
         name = (meta.attrib.get("name", "") or meta.attrib.get("property", "")).lower()
         if name in ("publishdate", "publish-date", "article:published_time",
                     "pubdate", "date", "weibo:article:create_at"):
-            meta_date = meta.attrib.get("content", "")
-            break
-    if meta_date:
-        d_t = extract_datetime(meta_date) or ("", "")
-    if d_t[0] is None:
-        # 发布时间通常出现在正文前部
+            d_t = extract_datetime(meta.attrib.get("content", ""))
+            if d_t[0]:
+                break
+    if not d_t[0]:
         head = text_all[:3000]
-        m = re.search(r"(20\d{2}[-/年.]\d{1,2}[-/月.]\d{1,2}[日]?\s*\d{0,2}[:点时]?\d{0,2})", head)
-        d_t = extract_datetime(m.group(1) if m else head) or (None, None)
-    if d_t[0]:
-        out["pub_date"], out["pub_time"] = d_t[0], d_t[1]
-    else:
+        # 优先匹配明确标为发布/刊发的时间，避免把活动日期当成发稿日。
+        label = re.search(r"(?:发布日期|发布时间|刊发日期|刊发时间|发表于)\s*[:：]?\s*", head)
+        if label:
+            d_t = extract_datetime(head[label.end():label.end() + 40])
+        if not d_t[0]:
+            for node in page.css("time"):
+                d_t = extract_datetime(node.attrib.get("datetime") or node.get_all_text())
+                if d_t[0]:
+                    break
+        if not d_t[0]:
+            # 独立日期行常紧跟标题，带有时间或来源，避免把正文中的事件日期当成发稿日。
+            line = re.search(
+                r"^\s*(20\d{2}[-/年.]\d{1,2}[-/月.]\d{1,2}[日]?"
+                r"(?:[ T]+\d{1,2}[:时点]\d{2}分?)?)(?:[ \t]*来源[:：].*)?[ \t]*$",
+                head[:600], re.MULTILINE)
+            if line:
+                d_t = extract_datetime(line.group(1))
+    if not d_t[0]:
         d_t = parse_date_from_url(url)
-        if d_t[0]:
-            out["pub_date"], out["pub_time"] = d_t[0], d_t[1]
+    if d_t[0]:
+        out["pub_date"], out["pub_time"] = d_t
 
     # 2) 正文：GNE 优先
     content = ""
     author = ""
-    if _gne is not None:
+    if GeneralNewsExtractor is not None:
         try:
-            res = _gne.extract(html, noise_node_list=["//div[@class='comment']"])
+            extractor = getattr(_local, "extractor", None)
+            if extractor is None:
+                extractor = _local.extractor = GeneralNewsExtractor()
+            res = extractor.extract(html, noise_node_list=["//div[@class='comment']"])
             content = (res.get("content") or "")[:3000]
             author = (res.get("author") or "")[:60]
         except Exception:
@@ -172,15 +191,23 @@ def enrich_article(url: str, title: str, summary: str = ""):
     return out
 
 
-def enrich_pending(items, limit=None):
+def enrich_pending(items, limit=None, should_stop=None):
     """对已入库但缺摘要/精确时间的条目做详情页富化（带限额）。"""
     limit = limit or config.ENRICH_LIMIT_PER_SOURCE
     done = 0
-    for it in items:
-        if done >= limit:
+    for it in islice(items, limit):
+        if should_stop and should_stop():
             break
         url, title = it["url"], it["title"]
-        r = enrich_article(url, title, it["summary"] or "")
+        try:
+            with net.source_requests(should_stop):
+                r = enrich_article(url, title, it["summary"] or "")
+        except Exception:
+            log.warning("详情富化失败：%s", url, exc_info=True)
+            db.bump_enrich_attempt(url)
+            continue
+        if should_stop and should_stop():
+            break
         if r["summary"] or r["pub_date"]:
             db.update_enrichment(
                 url, r["summary"], r["units"], r["category"],

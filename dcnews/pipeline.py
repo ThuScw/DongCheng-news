@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """流程编排：单周期监听抓取、按日期区间补爬。"""
 import logging
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
-from . import config, db, sources
-from .enrich import enrich_pending
-from .keywords import match_units, match_category, normalize_unit
+from . import config, db, net, sources
+from .enrich import enrich_article, enrich_pending
+from .keywords import match_units, match_category
 
 log = logging.getLogger("dcnews")
 
@@ -13,12 +15,68 @@ log = logging.getLogger("dcnews")
 MONITOR_WINDOW_DAYS = 3
 
 
-def _store_items(items):
-    """甄别 + 入库。返回 (新入库条数, 命中但重复条数, 命中统计, 新条目列表)。"""
+def _check_body(item, should_stop):
+    try:
+        with net.source_requests(should_stop):
+            return enrich_article(item["url"], item["title"], item["summary"])
+    except Exception:
+        log.warning("正文补查失败：%s", item["url"], exc_info=True)
+        return {}
+
+
+def _store_items(items, should_stop=None, date_from=None, date_to=None):
+    """先用候选摘要筛选，再分批补查未命中稿件的正文并入库。"""
     hits, per_source = sources.filter_dongcheng(items)
+    counts = Counter()
+    checked = {db.url_key(it["url"]) for it in hits}
+    candidates = []
+    deferred = 0
+    for it in items:
+        if should_stop and should_stop():
+            break
+        url = it["url"]
+        key = db.url_key(url)
+        if key in checked or not db.should_check_body(url):
+            continue
+        checked.add(key)
+        src = it["source_key"]
+        if counts[src] >= config.BODY_SCAN_PER_SOURCE:
+            deferred += 1
+            continue
+        counts[src] += 1
+        candidates.append(it)
+
+    unmatched, unavailable = [], []
+    body_failed = 0
+    if candidates:
+        with ThreadPoolExecutor(max_workers=config.BODY_SCAN_WORKERS) as executor:
+            for it, result in zip(candidates, executor.map(
+                    lambda item: _check_body(item, should_stop), candidates)):
+                if should_stop and should_stop():
+                    break
+                if not result.get("content"):
+                    unavailable.append(it["url"])
+                    body_failed += 1
+                    continue
+                item = dict(it, content=result["content"],
+                            summary=result["summary"], units=result["units"],
+                            category=result["category"],
+                            pub_date=result["pub_date"] or it["pub_date"],
+                            pub_time=result["pub_time"] or it["pub_time"])
+                body_hits, _ = sources.filter_dongcheng([item], include_body=True)
+                if body_hits:
+                    hits.append(item)
+                    per_source[item["source_key"]] = per_source.get(item["source_key"], 0) + 1
+                else:
+                    unmatched.append(it["url"])
+    db.remember_body_checks(unmatched, unavailable)
+
     new, dup = 0, 0
     inserted = []
     for it in hits:
+        day = it.get("pub_date")
+        if day and ((date_from and day < date_from) or (date_to and day > date_to)):
+            continue
         # 入库即基于标题+摘要计算单位与分类（详情富化后再升级）
         it.setdefault("units", match_units(it["title"], it.get("summary", "")))
         it.setdefault("category",
@@ -29,104 +87,117 @@ def _store_items(items):
             inserted.append(it)
         else:
             dup += 1
-    return new, dup, per_source, inserted
+    return new, dup, per_source, inserted, deferred, body_failed
 
 
-def run_cycle():
+def run_cycle(should_stop=None):
     """执行一个监听周期：全部数据源 → 甄别 → 入库 → 富化 → 心跳。"""
     started = datetime.now()
-    since = (started - timedelta(days=MONITOR_WINDOW_DAYS)).strftime("%Y-%m-%d")
-    items, stats = sources.run_all(date_from=since)
-    new, dup, per_source, inserted = _store_items(items)
+    since = (started - timedelta(days=MONITOR_WINDOW_DAYS - 1)).strftime("%Y-%m-%d")
+    items, stats = sources.run_all(date_from=since, should_stop=should_stop)
+    new, dup, per_source, inserted, deferred, body_failed = _store_items(
+        items, should_stop, date_from=since, date_to=started.date().isoformat())
 
-    # 对新入库且缺摘要/日期的条目做详情页富化；顺带消化历史积压
-    enriched = enrich_pending(inserted, limit=config.ENRICH_LIMIT_PER_SOURCE)
-    try:
-        backlog = db.get_need_enrich(20)
-        enriched += enrich_pending(backlog, limit=20)
-    except Exception:
-        pass
+    # 收到停止请求时跳过富化，尽快结束本轮
+    enriched = 0
+    if not (should_stop and should_stop()):
+        # 对新入库且缺摘要/日期的条目做详情页富化；顺带消化历史积压
+        enriched = enrich_pending(
+            [it for it in inserted if not it.get("content")],
+            limit=config.ENRICH_LIMIT_PER_SOURCE,
+            should_stop=should_stop)
+        try:
+            backlog = db.get_need_enrich(20)
+            enriched += enrich_pending(
+                backlog, limit=20, should_stop=should_stop)
+        except Exception:
+            pass
 
     total = db.count_news()
-    db.set_state("last_heartbeat", started.strftime("%Y-%m-%d %H:%M:%S"))
+    cancelled = bool(should_stop and should_stop())
+    complete = sum(not s["error"] for s in stats.values())
+    partial = sum(s["partial"] for s in stats.values())
+    failed = len(stats) - complete - partial
+    stamp = started.strftime("%Y-%m-%d %H:%M:%S")
+    if complete and not cancelled:
+        db.set_state("last_heartbeat", stamp)
     db.set_state("last_cycle_new", str(new))
     log.info(
         "HEARTBEAT cycle_at=%s new=%d dup=%d enriched=%d total=%d "
         "per_source=%s fetch_stats=%s",
-        started.strftime("%Y-%m-%d %H:%M:%S"), new, dup, enriched, total,
+        stamp, new, dup, enriched, total,
         per_source, stats,
     )
-    return {"new": new, "dup": dup, "enriched": enriched, "total": total}
+    return {"new": new, "dup": dup, "enriched": enriched, "total": total,
+            "complete": complete, "partial": partial, "failed": failed,
+            "body_deferred": deferred, "body_failed": body_failed,
+            "cancelled": cancelled, "heartbeat": stamp if complete and not cancelled else ""}
 
 
-def run_backfill(date_from: str, date_to: str = None):
-    """按日期区间补爬（断点续爬/指定起点）。
+def run_backfill(date_from: str, date_to: str = None, should_stop=None):
+    """CLI 兼容入口，返回新增条数。"""
+    return backfill_report(date_from, date_to, should_stop)["new"]
 
-    搜索型源按日期过滤并翻 config.SEARCH_MAX_PAGES 页；中新网按日滚动；
-    电子报按版面回溯（上限 config.EPAPER_MAX_BACKFILL_DAYS 天）。
-    重复执行是幂等的，中断后重新运行不会产生重复数据。
-    """
-    date_to = date_to or datetime.now().strftime("%Y-%m-%d")
+
+def resume_backfill(date_from, should_stop=None):
+    pending = db.get_state("pending_backfill")
+    date_from = min(pending, date_from) if pending else date_from
+    db.set_state("pending_backfill", date_from)
+    report = backfill_report(date_from, should_stop=should_stop)
+    if not report["cancelled"] and any(
+            not status["error"] for status in report["sources"].values()):
+        db.set_state("pending_backfill", "")
+    return report
+
+
+def backfill_report(date_from, date_to=None, should_stop=None):
+    """按日期回溯并记录每个来源的响应、实际候选日期和覆盖方式。"""
+    today = datetime.now().date()
+    end = min(datetime.strptime(date_to, "%Y-%m-%d").date(), today) if date_to else today
+    start = datetime.strptime(date_from, "%Y-%m-%d").date()
+    if start > end:
+        raise ValueError("补爬起始日期不能晚于结束日期")
+    floor = end - timedelta(days=config.MAX_BACKFILL_DAYS - 1)
+    date_from = max(start, floor).isoformat()
+    date_to = end.isoformat()
     log.info("BACKFILL start date_from=%s date_to=%s", date_from, date_to)
-    total_new = 0
-    # 1) 搜索型源
-    for src in sources.SEARCH_SOURCES:
-        try:
-            items = src.search(date_from, date_to,
-                               max_pages=config.SEARCH_MAX_PAGES)
-        except Exception as e:
-            log.warning("补爬源 %s 失败: %s", src.key, e)
-            continue
-        new, dup, _, inserted = _store_items(items)
-        enrich_pending(inserted, limit=60)
+    by_source = {}
+    total_new, deferred, body_failed = 0, 0, 0
+    labels = {row["key"]: row["media"] for row in sources.source_catalog()}
+    search_keys = {src.key for src in sources.SEARCH_SOURCES}
+    for src in sources.ALL_SOURCES:
+        if should_stop and should_stop():
+            break
+        mode = "当前入口页"
+        max_pages = None
+        if src.key in search_keys:
+            mode = "站内检索"
+            max_pages = config.SEARCH_MAX_PAGES
+        elif hasattr(src, "search"):
+            mode = "按日期回溯"
+        items, status = sources.collect_source(
+            src, date_from, date_to, should_stop, max_pages=max_pages)
+        new, dup, _, inserted, remaining, errors = _store_items(
+            items, should_stop, date_from, date_to)
+        enrich_pending([it for it in inserted if not it.get("content")],
+                       limit=60, should_stop=should_stop)
+        dates = sorted(it["pub_date"] for it in items if it.get("pub_date"))
+        by_source[src.key] = {
+            **status, "media": labels.get(src.key, src.key), "mode": mode, "new": new,
+            "first_date": dates[0] if dates else "", "last_date": dates[-1] if dates else "",
+        }
+        log.info("BACKFILL source=%s coverage=%s", src.key, by_source[src.key])
         total_new += new
-        log.info("BACKFILL source=%s candidates=%d new=%d dup=%d",
-                 src.key, len(items), new, dup)
-    # 2) 中新网滚动（按日回溯）
-    try:
-        cn = sources.ChinanewsScroll()
-        items = cn.search(date_from, date_to)
-        new, dup, _, inserted = _store_items(items)
-        enrich_pending(inserted, limit=60)
-        total_new += new
-        log.info("BACKFILL source=chinanews candidates=%d new=%d dup=%d",
-                 len(items), new, dup)
-    except Exception as e:
-        log.warning("中新网补爬失败: %s", e)
-    # 3) 电子报源（纸媒版面按日回溯：京报集团数字报、人民日报、光明日报等）
-    try:
-        ep_items = []
-        for src in sources.EPAPER_SOURCES:
-            try:
-                if hasattr(src, "search"):
-                    ep_items.extend(src.search(date_from, date_to))
-                else:  # 列表型（如北晚在线）走 fetch + 日期过滤
-                    ep_items.extend(src.fetch(date_from, date_to))
-            except Exception as e:
-                log.warning("电子报补爬 %s 失败: %s", src.key, e)
-        new, dup, _, inserted = _store_items(ep_items)
-        enrich_pending(inserted, limit=60)
-        total_new += new
-        log.info("BACKFILL source=epapers candidates=%d new=%d dup=%d",
-                 len(ep_items), new, dup)
-    except Exception as e:
-        log.warning("电子报补爬失败: %s", e)
-    # 4) 列表型源当前页（尽量补齐近端数据）
-    try:
-        items, _ = sources.run_all_list_only()
-        new, dup, _, inserted = _store_items(items)
-        total_new += new
-    except Exception as e:
-        log.warning("列表源补爬失败: %s", e)
-
-    total = db.count_news()
-    log.info("BACKFILL done date_from=%s date_to=%s new_total=%d db_total=%d",
-             date_from, date_to, total_new, total)
-    return total_new
+        deferred += remaining
+        body_failed += errors
+    return {"new": total_new, "date_from": date_from, "date_to": date_to,
+            "clipped": start < floor, "sources": by_source,
+            "body_deferred": deferred, "body_failed": body_failed,
+            "cancelled": bool(should_stop and should_stop())}
 
 
 def detect_interrupt(interval_min=None):
-    """通过数据库心跳 + 运行日志判断上次运行是否中断。
+    """通过最近有可用来源的监听周期判断是否需要继续补爬。
 
     返回 (中断与否, 说明, 建议补爬起点 'YYYY-MM-DD' 或 None)。
     """
@@ -134,18 +205,16 @@ def detect_interrupt(interval_min=None):
     now = datetime.now()
     last = None
 
-    # 1) 数据库心跳
+    pending = db.get_state("pending_backfill")
+    if pending:
+        return True, f"上次补爬尚未完成（{pending} 起）。", pending
+
     hb = db.get_state("last_heartbeat")
     if hb:
         try:
             last = datetime.strptime(hb, "%Y-%m-%d %H:%M:%S")
         except ValueError:
             pass
-
-    # 2) 日志尾部时间戳（以更晚者为准）
-    log_last = _log_last_timestamp()
-    if log_last and (last is None or log_last > last):
-        last = log_last
 
     if last is None:
         return False, "首次运行，无历史心跳记录。", None
@@ -154,34 +223,12 @@ def detect_interrupt(interval_min=None):
     threshold = interval_min * 60 * config.INTERRUPT_FACTOR
     if gap > threshold:
         # 补爬起点：上次心跳（并限制最大回溯窗口）
-        floor = now.timestamp() - config.MAX_BACKFILL_DAYS * 86400
-        start_ts = max(last.timestamp(), floor)
-        d = datetime.fromtimestamp(start_ts).strftime("%Y-%m-%d")
+        floor = now.date() - timedelta(days=config.MAX_BACKFILL_DAYS - 1)
+        d = max(last.date(), floor).isoformat()
         hours = gap / 3600.0
         return True, (f"检测到运行中断：上次心跳 {last:%Y-%m-%d %H:%M:%S}，"
                       f"距现在 {hours:.1f} 小时。"), d
     return False, f"心跳正常（上次 {last:%Y-%m-%d %H:%M:%S}）。", None
-
-
-def _log_last_timestamp():
-    import os
-    path = config.LOG_PATH
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - 20000))
-            tail = f.read().decode("utf-8", "ignore")
-        for line in reversed(tail.splitlines()):
-            m = __import__("re").match(
-                r"(20\d{2}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line.strip())
-            if m:
-                return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
-    except Exception:
-        pass
-    return None
 
 
 def run_window(days: int = 7) -> int:

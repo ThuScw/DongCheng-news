@@ -1,0 +1,227 @@
+# -*- coding: utf-8 -*-
+"""表格模型与状态徽章代理。"""
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRectF, QSize, Qt
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import QStyle, QStyledItemDelegate
+
+from . import theme
+
+PILL_ROLE = Qt.UserRole + 100
+
+LEVEL_META = {
+    1: ("强匹配", "red", "T1：出现“东城区/北京东城”等强匹配词"),
+    2: ("地标", "gold", "T2：王府井、雍和宫等东城独有地标"),
+    3: ("街道", "green", "T3：街道全称/简称叠加北京语境"),
+}
+
+SOURCE_KIND = {"search": "检索", "list": "列表", "epaper": "电子报"}
+
+
+class NewsTableModel(QAbstractTableModel):
+    HEADERS = ["日期", "媒体", "标题", "级别", "分类"]
+
+    def __init__(self, rows=None, parent=None):
+        super().__init__(parent)
+        self._rows = list(rows or [])
+
+    def set_rows(self, rows):
+        self.beginResetModel()
+        self._rows = list(rows or [])
+        self.endResetModel()
+
+    def row_at(self, row):
+        if 0 <= row < len(self._rows):
+            return self._rows[row]
+        return None
+
+    def rows(self):
+        return self._rows
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation != Qt.Horizontal:
+            return None
+        if role == Qt.DisplayRole:
+            return self.HEADERS[section]
+        if role == Qt.TextAlignmentRole:
+            if section in (0, 3, 4):
+                return int(Qt.AlignCenter)
+            return int(Qt.AlignLeft | Qt.AlignVCenter)
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        r = self._rows[index.row()]
+        col = index.column()
+        if role == Qt.DisplayRole:
+            if col == 0:
+                return r.get("pub_date") or "未知"
+            if col == 1:
+                return r.get("media") or r.get("source_key") or "—"
+            if col == 2:
+                return r.get("title") or ""
+            if col == 3:
+                return None
+            if col == 4:
+                return r.get("category") or "综合"
+        if role == PILL_ROLE and col == 3:
+            level = int(r.get("match_level") or 0)
+            meta = LEVEL_META.get(level)
+            return (meta[0], meta[1]) if meta else ("未分级", "gray")
+        if role == Qt.ToolTipRole:
+            if col == 2:
+                return r.get("title") or ""
+            if col == 3:
+                level = int(r.get("match_level") or 0)
+                meta = LEVEL_META.get(level)
+                return meta[2] if meta else "未分级"
+            if col == 1:
+                return r.get("media") or ""
+        if role == Qt.TextAlignmentRole:
+            if col in (0, 3, 4):
+                return int(Qt.AlignCenter)
+            return int(Qt.AlignVCenter | Qt.AlignLeft)
+        if role == Qt.ForegroundRole and col in (0, 4):
+            return QColor(theme.MUTED)
+        return None
+
+
+class SourceTableModel(QAbstractTableModel):
+    HEADERS = ["源标识", "媒体", "类型", "候选", "命中", "耗时", "状态", "说明"]
+
+    def __init__(self, rows=None, parent=None):
+        super().__init__(parent)
+        self._rows = list(rows or [])
+
+    def set_rows(self, rows):
+        self.beginResetModel()
+        self._rows = list(rows or [])
+        self.endResetModel()
+
+    def row_at(self, row):
+        if 0 <= row < len(self._rows):
+            return self._rows[row]
+        return None
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation != Qt.Horizontal:
+            return None
+        if role == Qt.DisplayRole:
+            return self.HEADERS[section]
+        if role == Qt.TextAlignmentRole:
+            if section in (2, 3, 4, 5, 6):
+                return int(Qt.AlignCenter)
+            return int(Qt.AlignLeft | Qt.AlignVCenter)
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        r = self._rows[index.row()]
+        col = index.column()
+        if role == Qt.DisplayRole:
+            if col == 0:
+                return r.get("key") or ""
+            if col == 1:
+                return r.get("media") or "—"
+            if col == 2:
+                return SOURCE_KIND.get(r.get("kind"), r.get("kind") or "—")
+            if col == 3:
+                count = r.get("count")
+                if count is None or int(count) < 0:
+                    return "—"
+                return int(count)
+            if col == 4:
+                hits = r.get("hits")
+                if hits is None or (r.get("error") and not r.get("partial")):
+                    return "—"
+                return int(hits)
+            if col == 5:
+                sec = r.get("seconds")
+                return "—" if sec is None else f"{float(sec):.1f}s"
+            if col == 6:
+                return None
+            if col == 7:
+                err = r.get("error")
+                if err:
+                    return err[:70]
+                if r.get("count") is None:
+                    return "尚未体检"
+                return "—"
+        if role == PILL_ROLE and col == 6:
+            if r.get("partial"):
+                return ("部分失败", "gold")
+            if r.get("error"):
+                return ("异常", "danger")
+            if r.get("count") is None:
+                return ("未体检", "gray")
+            if int(r.get("count") or 0) <= 0:
+                return ("无候选", "gray")
+            if int(r.get("hits") or 0) == 0:
+                return ("零命中", "gold")
+            return ("有命中", "green")
+        if role == Qt.ToolTipRole:
+            if col == 7 and r.get("error"):
+                return r["error"]
+            if col == 0:
+                return r.get("key") or ""
+        if role == Qt.TextAlignmentRole:
+            if col in (2, 3, 4, 5, 6):
+                return int(Qt.AlignCenter)
+            return int(Qt.AlignVCenter | Qt.AlignLeft)
+        if role == Qt.ForegroundRole and col in (0, 2, 3, 4, 5, 7):
+            return QColor(theme.MUTED)
+        return None
+
+
+class PillDelegate(QStyledItemDelegate):
+    """在单元格中绘制小方角状态标签；灰色档位用描边而非色块。"""
+
+    def paint(self, painter: QPainter, option, index):
+        pill = index.data(PILL_ROLE)
+        if not pill:
+            super().paint(painter, option, index)
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        if option.state & QStyle.State_Selected:
+            painter.fillRect(option.rect, QColor(theme.PRIMARY_SOFT))
+        else:
+            painter.fillRect(option.rect, QColor(theme.SURFACE))
+        painter.setPen(QColor(theme.ROW_LINE))
+        y = option.rect.bottom()
+        painter.drawLine(option.rect.left(), y, option.rect.right(), y)
+        text, tone = pill
+        bg, fg = theme.tone_colors(tone)
+        font = theme.ui_font(9, bold=tone != "gray")
+        painter.setFont(font)
+        width = painter.fontMetrics().horizontalAdvance(text) + 18
+        rect = QRectF(option.rect.center().x() - width / 2,
+                      option.rect.center().y() - 9, width, 18)
+        if tone == "gray":
+            painter.setPen(QPen(QColor(theme.BORDER_STRONG), 1))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5),
+                                    4, 4)
+        else:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(bg))
+            painter.drawRoundedRect(rect, 4, 4)
+        painter.setPen(QColor(fg))
+        painter.drawText(rect, Qt.AlignCenter, text)
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        return QSize(90, 40)
