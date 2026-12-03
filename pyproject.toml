@@ -5,12 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dcnew"
 version = "1.0"
-description = "北京市东城区新闻监测（桌面版 + CLI，Scrapling + GNE，注册 57 个数据源）"
+description = "北京市东城区新闻监测（桌面版 + CLI，Scrapling + GNE）"
 requires-python = ">=3.9"
 dependencies = [
     "scrapling>=0.5",
     "gne>=0.0.6",
     "requests>=2.28",
+    "python-dotenv>=1.0,<2",
     "openpyxl>=3.1",
     # Scrapling 0.5 内部无条件导入但未声明为依赖，需显式安装
     "patchright>=1.60",

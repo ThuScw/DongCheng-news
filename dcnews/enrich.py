@@ -10,6 +10,8 @@ import threading
 from itertools import islice
 from datetime import datetime
 
+from scrapling import Selector
+
 from . import config, db, net
 from .keywords import match_units, match_category
 
@@ -64,14 +66,19 @@ def parse_date_from_url(url: str):
         return None, None
     from urllib.parse import urlparse
     path = urlparse(url).path or ""
-    m = re.search(r"(?<!\d)(20\d{2})([-/]?)(\d{2})\2(\d{2})(?!\d)", path)
-    if m:
-        y, mo, d = int(m.group(1)), int(m.group(3)), int(m.group(4))
-        if 1 <= mo <= 12 and 1 <= d <= 31:
-            try:
-                return (datetime(y, mo, d).strftime("%Y-%m-%d"),) * 2
-            except ValueError:
-                pass
+    patterns = (
+        r"(?<!\d)(?P<year>20\d{2})(?P<sep>[-/]?)(?P<month>\d{2})(?P=sep)(?P<day>\d{2})(?!\d)",
+        r"/(?P<year>20\d{2})/(?P<month>\d{2})(?P<day>\d{2})(?=/|[._-]|$)",
+    )
+    for pattern in patterns:
+        m = re.search(pattern, path)
+        if not m:
+            continue
+        y, mo, d = (int(m[key]) for key in ("year", "month", "day"))
+        try:
+            return (datetime(y, mo, d).strftime("%Y-%m-%d"),) * 2
+        except ValueError:
+            continue
     return None, None
 
 
@@ -104,14 +111,65 @@ def extract_byline(author: str, page_text: str, content: str) -> str:
     return " ".join(parts)[:400]
 
 
+_ARTICLE_PARAGRAPHS = (
+    "[itemprop=articleBody] p, article p, #articleContent p, #article-content p, "
+    ".article-content p, .article-body p, .articleContent p, "
+    ".TRS_Editor p, .trs_editor p, .articleCon p, .content-article p, "
+    "#mainText p, .branch_con_text > p"
+)
+_PARAGRAPH_BREAK = re.compile(r"(?:<br\b[^>]*>\s*){2,}", re.IGNORECASE)
+_PARAGRAPH_LABEL = re.compile(
+    r"^(?:来源|原标题|作者|责编|责任编辑|编辑|校对|摄影|图片说明|供图|"
+    r"发布日期|发布时间|刊发日期|日期)\s*[:：]")
+_CAPTION = re.compile(r"^(?:图[为①②③④⑤\d：:]|资料图|图片[：:])|"
+                      r"^.{1,45}(?:摄|供图|制图)[。\s]*$")
+_PARAGRAPH_DATE = re.compile(
+    r"^20\d{2}[-/年.]\d{1,2}[-/月.]\d{1,2}日?"
+    r"(?:[ T]+\d{1,2}[:时点]\d{2}(?:[:：]\d{2}|分)?)?"
+    r"(?:\s*来源[:：].*)?$")
+
+
+def first_article_paragraph(page, title, extracted_html="", extracted_text=""):
+    """Return the first substantive paragraph from the article body."""
+    def usable(text):
+        text = net.clean_text(text)
+        if (len(text) < 8 or db.normalize_title(text) == db.normalize_title(title)
+                or _PARAGRAPH_LABEL.match(text) or _CAPTION.match(text)
+                or _PARAGRAPH_DATE.match(text)
+                or not re.search(r"[\u4e00-\u9fffA-Za-z]", text)):
+            return ""
+        return text
+
+    # Keep inline formatting together and treat explicit blank lines as a paragraph break.
+    def select_from(paragraphs):
+        for paragraph in paragraphs:
+            parts = _PARAGRAPH_BREAK.split(paragraph.html_content)
+            blocks = (paragraph,) if len(parts) == 1 else (
+                Selector(content=part) for part in parts if part.strip())
+            for block in blocks:
+                if lead := usable(block.get_all_text(separator="")):
+                    return lead
+        return ""
+
+    lead = select_from(page.css(_ARTICLE_PARAGRAPHS))
+    if not lead and extracted_html:
+        lead = select_from(Selector(content=extracted_html).css("p"))
+    if lead:
+        return lead
+    for line in extracted_text.splitlines():
+        if lead := usable(line):
+            return lead
+    return ""
+
+
 def enrich_article(url: str, title: str, summary: str = ""):
     """抓取文章页，提取发布时间、正文摘要。
 
-    返回 dict：{summary, units, category, pub_date, pub_time, content}
-    失败时返回空 dict（调用方保留原值）。
+    返回正文、首段、提取字段和页面是否取得的标记。
     """
     out = {"summary": "", "units": [], "category": "",
-           "pub_date": "", "pub_time": "", "content": ""}
+           "pub_date": "", "pub_time": "", "content": "",
+           "first_paragraph": "", "page_fetched": False}
     if net.referer_for(url):
         # 电子报站点（需 Referer，普通 fetch_page 会 403）
         text, page = net.fetch_page_with_referer(url, retries=1)
@@ -125,6 +183,7 @@ def enrich_article(url: str, title: str, summary: str = ""):
             return out
         html = page.html_content or ""
         text_all = page.get_all_text() or ""
+    out["page_fetched"] = bool(html)
 
     # 1) 时间：meta 标签优先，其次全文正则，再次 URL
     d_t = (None, None)
@@ -161,18 +220,24 @@ def enrich_article(url: str, title: str, summary: str = ""):
 
     # 2) 正文：GNE 优先
     content = ""
+    body_html = ""
     author = ""
     if GeneralNewsExtractor is not None:
         try:
             extractor = getattr(_local, "extractor", None)
             if extractor is None:
                 extractor = _local.extractor = GeneralNewsExtractor()
-            res = extractor.extract(html, noise_node_list=["//div[@class='comment']"])
+            res = extractor.extract(
+                html, noise_node_list=["//div[@class='comment']"], with_body_html=True)
             content = (res.get("content") or "")[:3000]
+            body_html = res.get("body_html") or ""
             author = (res.get("author") or "")[:60]
         except Exception:
             content = ""
-    if not content:
+    out["first_paragraph"] = first_article_paragraph(page, title, body_html, content)
+    if branch_paragraphs := page.css(".branch_con_text > p"):
+        content = "\n".join(p.get_all_text(separator="") for p in branch_paragraphs)[:3000]
+    elif not content:
         content = text_all[:3000]
     out["content"] = content
 

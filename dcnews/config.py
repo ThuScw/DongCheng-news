@@ -108,5 +108,5 @@ SEARCH_MAX_PAGES = 10
 # 断点判定：心跳缺失超过 N 个周期视为中断
 INTERRUPT_FACTOR = 2
 
-# 东城区人民政府官网（本环境可能无法直连，境内可用；失败自动跳过）
-BJDC_GOV_URL = "https://www.bjdc.gov.cn/"
+# 东城区人民政府门户网站
+BJDC_GOV_URL = "https://www.bjdch.gov.cn/"

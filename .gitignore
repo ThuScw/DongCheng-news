@@ -20,7 +20,12 @@ packaging/assets/app.ico
 packaging/assets/wizard.png
 packaging/assets/wizard_small.png
 
-# 本地配置
+# 本地 API 密钥、覆盖配置与保存时的临时文件
+.env
+.env.*
+!.env.example
+
+# 编辑器本地配置
 .claude/settings.local.json
 
 # 运行时数据（首次运行自动创建）

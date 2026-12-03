@@ -103,7 +103,7 @@ def test_enrich_pending_respects_limit(monkeypatch):
 
 def test_source_catalog_integrity():
     catalog = sources.source_catalog()
-    assert len(catalog) == len(sources.ALL_SOURCES) == 57
+    assert len(catalog) == len(sources.ALL_SOURCES) == 60
     keys = [row["key"] for row in catalog]
     assert len(keys) == len(set(keys))
     assert {row["kind"] for row in catalog} == {"search", "list", "epaper"}

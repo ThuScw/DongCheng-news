@@ -8,21 +8,21 @@
   dcnew crawl              前台立即执行一轮抓取（调试用）
   dcnew download [d]       拉取最近 d 天数据并生成 Excel（默认 7 天=一周）
   dcnew latest [d]         终端简洁列举最近 d 条新闻（默认 10 条）
-  dcnew doctor [d]         并发体检全部 57 源（不写库；d=回看天数，默认 3）
+  dcnew doctor [d]         并发体检全部注册源（不写库；d=回看天数，默认 3）
 """
 import argparse
 import logging
 import re
 import sys
 
-from . import __version__, daemon
+from . import __version__, daemon, sources
 
 
 def build_parser():
     p = argparse.ArgumentParser(
         prog="dcnew",
         description="北京市东城区新闻监测爬取 CLI 工具"
-                    "（核心引擎：Scrapling + GNE，57 个数据源）")
+                    f"（核心引擎：Scrapling + GNE，{len(sources.ALL_SOURCES)} 个数据源）")
     p.add_argument("--version", action="version",
                    version=f"dcnew {__version__}")
     sub = p.add_subparsers(dest="cmd")

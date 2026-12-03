@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """数据源适配器：统一返回候选新闻列表 [{url,title,media,pub_date,pub_time,summary}]。
 
-共 57 个数据源，四类：
+数据源按采集方式分为四类：
   A. 站内搜索型（search()，支持关键词检索与时间过滤，用于补爬）：
      - cctv        央视网（Scrapling 解析服务端渲染搜索页）
      - chinadaily  中国日报网检索 API（JSON）
@@ -17,7 +17,7 @@
      人民论坛网、中评网、中国警察网、未来网、中国共产党新闻网、香港商报、
      中国妇女网、证券时报网、东方财富网、民主与法制网、文旅中国、
      中国政府网、京报网（北京日报）、21财经、中国质量新闻网、
-     东城区人民政府官网
+     东城区人民政府官网、中新社北京分社、北京商报、北京市文化和旅游局
   D. 电子报型（纸媒版面，按日期可回溯，v1.3.0 新增）：
      - epaper_bjrb / epaper_bjwb / epaper_bjqn  京报集团数字报
        （北京日报、北京晚报、北京青年报；URL 按日期组织，可回溯任意日期）
@@ -518,13 +518,20 @@ class ListSource:
     media = ""
     pages = []
     domain = ""
+    extra_domains = ()
     art = None
     encoding = ""  # 非 UTF-8 站点（如 GBK）填写编码，走 requests 解码
+    https_articles = False
     skip_title_prefix = ("更多", "图片", "视频专题", "点击", "查看", "详情",
                          "[", "专题", "热线", "关于", "登录", "注册")
 
     def _url_ok(self, url):
-        if self.domain and self.domain not in url:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or ""
+        if parsed.scheme not in ("http", "https"):
+            return False
+        if self.domain and not any(host == domain or host.endswith("." + domain)
+                                   for domain in (self.domain, *self.extra_domains)):
             return False
         if self.art is not None:
             return bool(self.art.search(url))
@@ -554,6 +561,8 @@ class ListSource:
                 if not href or href.startswith(("#", "javascript", "mailto")):
                     continue
                 url = _abs(page_url, href)
+                if self.https_articles and url.startswith("http://"):
+                    url = "https://" + url[len("http://"):]
                 if url in seen:
                     continue
                 title = _clean_title(a.get_all_text() or "")
@@ -603,12 +612,26 @@ class ChinanewsScroll(ListSource):
 
 
 class BjdcGov(ListSource):
-    """东城区人民政府官网（政务动态）。境外/受限网络不可达时自动跳过。"""
+    """东城区人民政府门户的区级、部门和街道新闻。"""
     key = "bjdc_gov"
     media = "东城区人民政府网"
-    pages = [config.BJDC_GOV_URL]
-    domain = "bjdc.gov.cn"
-    art = re.compile(r"\.(?:s)?html?$|art/\d+")
+    pages = [_abs(config.BJDC_GOV_URL, f"ywdt/{section}/")
+             for section in ("dcyw", "bmdt", "jddt")]
+    domain = "bjdch.gov.cn"
+    art = re.compile(r"/ywdt/(?:dcyw|bmdt|jddt)/20\d{4}/t20\d{6}_\d+\.html$")
+
+
+class ChinanewsBeijing(ListSource):
+    """中新社北京分社网页，与全国滚动新闻共用媒体名去重。"""
+
+    key = "chinanews_bj"
+    media = "中新网"
+    default_media = "中新社北京分社"
+    pages = ["https://www.bj.chinanews.com.cn/focus/1.html",
+             "https://www.bj.chinanews.com.cn/"]
+    domain = "bj.chinanews.com.cn"
+    art = re.compile(r"/news/20\d{2}/\d{4}/\d+\.html$")
+
 
 class MzyfzSource(ListSource):
     """民主与法制网：站点为 GBK 编码，使用 requests 手动解码。"""
@@ -642,13 +665,14 @@ class MzyfzSource(ListSource):
         return items
 
 
-# ---------- 列表源定义（46 家） ----------
+# ---------- 列表源定义 ----------
 
 class PeopleRoot(ListSource):
     """人民网：主站 + 北京频道。"""
     key = "people"
     media = "人民网"
-    pages = ["http://www.people.com.cn/", "http://bj.people.com.cn/"]
+    pages = ["http://bj.people.com.cn/GB/82838/", "http://www.people.com.cn/",
+             "http://bj.people.com.cn/"]
     domain = "people.com.cn"
     art = re.compile(r"/n\d+/20\d{2}/\d{4}/c\d+-\d+\.html?")
 
@@ -657,8 +681,9 @@ class XinhuaRoot(ListSource):
     """新华网：主站 + 北京频道。"""
     key = "xinhua"
     media = "新华网"
-    pages = ["http://www.xinhuanet.com/", "http://www.bj.xinhuanet.com/"]
+    pages = ["http://www.bj.news.cn/", "http://www.xinhuanet.com/"]
     domain = "xinhuanet.com"
+    extra_domains = ("news.cn",)
     art = re.compile(r"xinhuanet\.com/.+\.s?html?$|"
                      r"news\.cn/20\d{6}/[0-9a-f]{16,}/c\.html")
 
@@ -672,10 +697,10 @@ class Qianlong(ListSource):
 
 
 class Bjnews(ListSource):
-    """新京报网。"""
+    """新京报：北京知道频道及主页。"""
     key = "bjnews"
     media = "新京报"
-    pages = ["https://www.bjnews.com.cn/"]
+    pages = ["https://www.bjnews.com.cn/beijing", "https://www.bjnews.com.cn/"]
     domain = "bjnews.com.cn"
 
 
@@ -823,7 +848,7 @@ class BeijingGov(ListSource):
     """首都之窗（北京市人民政府门户网站）。"""
     key = "beijing_gov"
     media = "首都之窗"
-    pages = ["https://www.beijing.gov.cn/"]
+    pages = ["https://www.beijing.gov.cn/ywdt/gqrd/", "https://www.beijing.gov.cn/"]
     domain = "beijing.gov.cn"
 
 
@@ -985,8 +1010,30 @@ class Bjd(ListSource):
     """京报网（北京日报）。"""
     key = "bjd"
     media = "京报网"
-    pages = ["https://www.bjd.com.cn/"]
+    pages = ["https://www.bjd.com.cn/jbw/news/", "https://www.bjd.com.cn/"]
     domain = "bjd.com.cn"
+
+
+class BeijingCultureNews(ListSource):
+    """北京市文化和旅游局新闻中心。"""
+
+    key = "beijing_culture"
+    media = "北京市文化和旅游局"
+    pages = ["https://whlyj.beijing.gov.cn/zwgk/xwzx/hycz/"]
+    domain = "whlyj.beijing.gov.cn"
+    art = re.compile(r"/zwgk/xwzx/hycz/20\d{4}/t20\d{6}_\d+\.html$")
+
+
+class BeijingBusinessNews(ListSource):
+    """北京商报的旅游与餐饮频道。"""
+
+    key = "beijing_business"
+    media = "北京商报"
+    pages = ["https://www.bbtnews.com.cn/chuizhipd/chanjingzx/lvyoupd/",
+             "https://www.bbtnews.com.cn/chuizhipd/shangyexinwenzhongxi/canyinpd/"]
+    domain = "bbtnews.com.cn"
+    art = re.compile(r"/20\d{2}/\d{4}/\d+\.shtml$")
+    https_articles = True
 
 
 class Jj21(ListSource):
@@ -1297,7 +1344,8 @@ SEARCH_SOURCES = [CctvSearch(), ChinaDailySearch(), ThepaperSearch(),
                   BaiduSearch(), ToutiaoSearch()]
 LIST_SOURCES = [
     PeopleRoot(), XinhuaRoot(), ChinanewsScroll(), Qianlong(), Bjnews(),
-    Cri(), BjdcGov(), Gmw(), Cnr(), Workercn(), Cyol(), YouthCn(), CeCn(),
+    Cri(), BjdcGov(), ChinanewsBeijing(), BeijingCultureNews(), BeijingBusinessNews(),
+    Gmw(), Cnr(), Workercn(), Cyol(), YouthCn(), CeCn(),
     Stdaily(), Liaowang(), Banyuetan(), Rmzxb(), ChinaCom(), Haiwainet(),
     Qstheory(), LegalDaily(), Jkb(), Ynet(), BeijingGov(), Ifeng(),
     Jiemian(), Takungpao(), Wenweipo(), NetEase(), Sohu(), Nbd(), Rmlt(),
@@ -1322,6 +1370,7 @@ TRUSTED_SEARCH_KEYS = {s.key for s in SEARCH_SOURCES}
 # 北京本地媒体（T3 关键词语境自动成立）
 BEIJING_MEDIA_KEYS = {"people", "xinhua", "qianlong", "bjnews", "bjdc_gov",
                       "ynet", "beijing_gov", "bjd", "chinanews",
+                      "chinanews_bj", "beijing_culture", "beijing_business",
                       "epaper_bjrb", "epaper_bjwb", "epaper_bjqn",
                       "takefoto"}
 
@@ -1340,8 +1389,8 @@ def source_catalog() -> list:
               ("epaper", EPAPER_SOURCES))
     for kind, srcs in groups:
         for src in srcs:
-            media = (getattr(src, "media", "")
-                     or getattr(src, "default_media", "")
+            media = (getattr(src, "default_media", "")
+                     or getattr(src, "media", "")
                      or _SEARCH_MEDIA.get(src.key, src.key))
             catalog.append({"key": src.key, "media": media, "kind": kind})
     return catalog

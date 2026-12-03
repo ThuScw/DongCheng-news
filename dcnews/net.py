@@ -9,6 +9,7 @@ import threading
 import time
 import random
 from contextlib import contextmanager
+from urllib.parse import urlsplit
 
 import requests
 from scrapling import Fetcher
@@ -23,6 +24,9 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
 _local = threading.local()
+
+# 中新社北京分社的正文和频道采用 GBK 标准的中文编码。
+_HTML_ENCODINGS = {"www.bj.chinanews.com.cn": "gb18030"}
 
 
 @contextmanager
@@ -86,7 +90,10 @@ def get_fetcher() -> Fetcher:
 
 
 def fetch_page(url: str, retries: int = 2, timeout: int = None):
-    """用 Scrapling 抓取页面，返回 AdaptiveResponse 或 None。"""
+    """抓取页面，按站点所需编码返回 Scrapling 页面对象。"""
+    encoding = _HTML_ENCODINGS.get(urlsplit(url).hostname)
+    if encoding:
+        return fetch_page_decoded(url, encoding, retries=retries, timeout=timeout)
     timeout = timeout or config.HTTP_TIMEOUT
 
     def fetch():

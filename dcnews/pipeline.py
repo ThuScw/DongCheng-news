@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from . import config, db, net, sources
 from .enrich import enrich_article, enrich_pending
 from .keywords import match_units, match_category
+from .screening import NewsScreening
 
 log = logging.getLogger("dcnews")
 
@@ -24,8 +25,9 @@ def _check_body(item, should_stop):
         return {}
 
 
-def _store_items(items, should_stop=None, date_from=None, date_to=None):
-    """先用候选摘要筛选，再分批补查未命中稿件的正文并入库。"""
+def _store_items(items, should_stop=None, date_from=None, date_to=None,
+                 screening=None, source_key=None):
+    """筛选候选并在入库前执行已启用的 DeepSeek 二筛。"""
     hits, per_source = sources.filter_dongcheng(items)
     counts = Counter()
     checked = {db.url_key(it["url"]) for it in hits}
@@ -63,6 +65,8 @@ def _store_items(items, should_stop=None, date_from=None, date_to=None):
                             category=result["category"],
                             pub_date=result["pub_date"] or it["pub_date"],
                             pub_time=result["pub_time"] or it["pub_time"])
+                if "first_paragraph" in result:
+                    item["first_paragraph"] = result["first_paragraph"]
                 body_hits, _ = sources.filter_dongcheng([item], include_body=True)
                 if body_hits:
                     hits.append(item)
@@ -71,8 +75,7 @@ def _store_items(items, should_stop=None, date_from=None, date_to=None):
                     unmatched.append(it["url"])
     db.remember_body_checks(unmatched, unavailable)
 
-    new, dup = 0, 0
-    inserted = []
+    eligible = []
     for it in hits:
         day = it.get("pub_date")
         if day and ((date_from and day < date_from) or (date_to and day > date_to)):
@@ -81,13 +84,15 @@ def _store_items(items, should_stop=None, date_from=None, date_to=None):
         it.setdefault("units", match_units(it["title"], it.get("summary", "")))
         it.setdefault("category",
                       match_category(it["title"], it.get("summary", "")))
-        ok = db.insert_news(it)
-        if ok:
-            new += 1
-            inserted.append(it)
-        else:
-            dup += 1
-    return new, dup, per_source, inserted, deferred, body_failed
+        eligible.append(it)
+
+    if screening is not None:
+        screening.enqueue(eligible, date_from, date_to)
+        inserted, dup = screening.drain(source_key)
+    else:
+        inserted = [item for item in eligible if db.insert_news(item)]
+        dup = len(eligible) - len(inserted)
+    return len(inserted), dup, per_source, inserted, deferred, body_failed
 
 
 def run_cycle(should_stop=None):
@@ -95,17 +100,22 @@ def run_cycle(should_stop=None):
     started = datetime.now()
     since = (started - timedelta(days=MONITOR_WINDOW_DAYS - 1)).strftime("%Y-%m-%d")
     items, stats = sources.run_all(date_from=since, should_stop=should_stop)
+    screening = NewsScreening.configured(should_stop)
     new, dup, per_source, inserted, deferred, body_failed = _store_items(
-        items, should_stop, date_from=since, date_to=started.date().isoformat())
+        items, should_stop, date_from=since, date_to=started.date().isoformat(),
+        screening=screening)
 
     # 收到停止请求时跳过富化，尽快结束本轮
     enriched = 0
     if not (should_stop and should_stop()):
         # 对新入库且缺摘要/日期的条目做详情页富化；顺带消化历史积压
-        enriched = enrich_pending(
-            [it for it in inserted if not it.get("content")],
-            limit=config.ENRICH_LIMIT_PER_SOURCE,
-            should_stop=should_stop)
+        if screening is None:
+            enriched = enrich_pending(
+                [it for it in inserted if not it.get("content")],
+                limit=config.ENRICH_LIMIT_PER_SOURCE,
+                should_stop=should_stop)
+        else:
+            enriched = sum(bool(it.get("summary") or it.get("pub_date")) for it in inserted)
         try:
             backlog = db.get_need_enrich(20)
             enriched += enrich_pending(
@@ -165,6 +175,7 @@ def backfill_report(date_from, date_to=None, should_stop=None):
     total_new, deferred, body_failed = 0, 0, 0
     labels = {row["key"]: row["media"] for row in sources.source_catalog()}
     search_keys = {src.key for src in sources.SEARCH_SOURCES}
+    screening = NewsScreening.configured(should_stop)
     for src in sources.ALL_SOURCES:
         if should_stop and should_stop():
             break
@@ -178,9 +189,10 @@ def backfill_report(date_from, date_to=None, should_stop=None):
         items, status = sources.collect_source(
             src, date_from, date_to, should_stop, max_pages=max_pages)
         new, dup, _, inserted, remaining, errors = _store_items(
-            items, should_stop, date_from, date_to)
-        enrich_pending([it for it in inserted if not it.get("content")],
-                       limit=60, should_stop=should_stop)
+            items, should_stop, date_from, date_to, screening=screening, source_key=src.key)
+        if screening is None:
+            enrich_pending([it for it in inserted if not it.get("content")],
+                           limit=60, should_stop=should_stop)
         dates = sorted(it["pub_date"] for it in items if it.get("pub_date"))
         by_source[src.key] = {
             **status, "media": labels.get(src.key, src.key), "mode": mode, "new": new,

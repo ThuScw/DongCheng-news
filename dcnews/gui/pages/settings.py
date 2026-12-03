@@ -4,10 +4,11 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
 
-from ... import config
+from ... import config, llm_config, sources
 from .. import GUI_VERSION
 from ..app import open_path
 from ..widgets import Card, InfoRow, PageHeader, SectionTitle
+from .screening_settings import ScreeningSettingsDialog
 
 CLI_VERSION = "1.0"
 
@@ -55,6 +56,7 @@ class SettingsPage(QWidget):
         lay.addWidget(PageHeader("设置", "本地数据位置与抓取参数"))
         lay.addWidget(self._build_paths_card())
         lay.addWidget(self._build_crawl_card())
+        lay.addWidget(self._build_screening_card())
         lay.addWidget(self._build_about_card())
         lay.addStretch(1)
 
@@ -74,6 +76,40 @@ class SettingsPage(QWidget):
         note.setWordWrap(True)
         card.body.addWidget(note)
         return card
+
+    def _build_screening_card(self):
+        card = Card()
+        row = QHBoxLayout()
+        row.addWidget(SectionTitle("新闻筛查"))
+        self._screening_status = QLabel()
+        self._screening_status.setObjectName("Muted")
+        self._screening_status.setTextFormat(Qt.PlainText)
+        row.addWidget(self._screening_status, 1)
+        button = QPushButton("配置模型")
+        button.setObjectName("Secondary")
+        button.clicked.connect(self._open_screening_settings)
+        row.addWidget(button)
+        card.body.addLayout(row)
+        self.on_activated()
+        return card
+
+    def on_activated(self):
+        try:
+            settings = llm_config.load_settings()
+            if settings.enabled:
+                settings.endpoint()
+                provider = llm_config.PROVIDERS[settings.provider].name
+                status = f"已启用 · {provider} · {settings.model}"
+            else:
+                status = "未启用"
+        except (OSError, ValueError):
+            status = "配置需要检查"
+        self._screening_status.setText(status)
+
+    def _open_screening_settings(self):
+        dialog = ScreeningSettingsDialog(self.ctx, self)
+        if dialog.exec():
+            self.on_activated()
 
     def _build_crawl_card(self):
         card = Card()
@@ -118,10 +154,10 @@ class SettingsPage(QWidget):
         card.body.addWidget(InfoRow("命令行版本", CLI_VERSION))
         card.body.addWidget(InfoRow(
             "数据来源",
-            "57 个注册源，覆盖检索、列表与电子报三类采集方式"))
+            f"{len(sources.ALL_SOURCES)} 个注册源，覆盖检索、列表与电子报"))
         card.body.addWidget(InfoRow(
             "技术栈", "PySide6 · Scrapling · GNE · SQLite · openpyxl"))
-        note = QLabel("所有数据保存在本机，程序不会上传抓取内容。"
+        note = QLabel("新闻库和报表保存在本机。启用筛查时，所选模型仅接收标题和首段正文。"
                       "请遵守来源网站的访问条款。")
         note.setObjectName("Faint")
         note.setWordWrap(True)

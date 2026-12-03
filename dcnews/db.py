@@ -5,6 +5,7 @@ import re
 import sqlite3
 import hashlib
 import threading
+import time
 from datetime import datetime, timedelta
 
 from . import config
@@ -57,6 +58,14 @@ def init_db():
             url_hash TEXT PRIMARY KEY,
             retry_after TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS news_screening (
+            url_hash TEXT PRIMARY KEY,
+            source_key TEXT NOT NULL,
+            candidate TEXT,
+            retry_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_screening_retry
+            ON news_screening(retry_at) WHERE candidate IS NOT NULL;
         """
     )
     # 序列化旧库迁移，避免多个入口同时给同一张表加列。
@@ -104,7 +113,7 @@ def title_key(title: str, media: str) -> str:
     return hashlib.md5(payload.encode("utf-8")).hexdigest()
 
 
-def insert_news(item: dict) -> bool:
+def insert_news(item: dict, *, commit=True) -> bool:
     """插入一条新闻；已存在返回 False。
 
     item 字段：url/title/media/source_key/pub_date/pub_time/summary/
@@ -121,8 +130,10 @@ def insert_news(item: dict) -> bool:
          summary, keyword, match_level, units, category, fetched_at,
          title_hash)
         SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
-        WHERE ? = '' OR NOT EXISTS (
+        WHERE (? = '' OR NOT EXISTS (
             SELECT 1 FROM news WHERE title_hash=? AND pub_date=?
+        )) AND NOT EXISTS (
+            SELECT 1 FROM news_screening WHERE url_hash=?
         )
         """,
         (
@@ -134,10 +145,11 @@ def insert_news(item: dict) -> bool:
             "、".join(item.get("units", []) or []),
             item.get("category", ""),
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            h2, pub_date, h2, pub_date,
+            h2, pub_date, h2, pub_date, h,
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return cur.rowcount > 0
 
 
@@ -149,12 +161,79 @@ def exists_news(url: str) -> bool:
     return row is not None
 
 
+def is_duplicate_news(item):
+    """检查确认入库的 URL 或同媒体、同题、同日稿件。"""
+    return get_conn().execute(
+        "SELECT 1 FROM news WHERE url_hash=? OR (title_hash=? AND pub_date=?) LIMIT 1",
+        (url_key(item["url"]), title_key(item["title"], item.get("media")),
+         item.get("pub_date") or None),
+    ).fetchone() is not None
+
+
+def enqueue_screening(rows):
+    with get_conn() as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO news_screening(url_hash,source_key,candidate) "
+            "VALUES(?,?,?)", rows)
+
+
+def due_screening(source_key=None):
+    sql = ("SELECT url_hash FROM news_screening "
+           "WHERE candidate IS NOT NULL AND retry_at<=?")
+    params = [int(time.time())]
+    if source_key is not None:
+        sql += " AND source_key=?"
+        params.append(source_key)
+    return get_conn().execute(sql + " ORDER BY retry_at,rowid", params).fetchall()
+
+
+def claim_screening(key):
+    now = int(time.time())
+    lease = now + 300
+    with get_conn() as conn:
+        claimed = conn.execute(
+            "UPDATE news_screening SET retry_at=? "
+            "WHERE url_hash=? AND candidate IS NOT NULL AND retry_at<=?",
+            (lease, key, now),
+        )
+        if claimed.rowcount:
+            row = conn.execute(
+                "SELECT candidate FROM news_screening WHERE url_hash=?", (key,)
+            ).fetchone()
+            return lease, row["candidate"]
+        return None
+
+
+def defer_screening(key, lease, candidate, seconds):
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE news_screening SET candidate=?, retry_at=? "
+            "WHERE url_hash=? AND retry_at=?",
+            (candidate, int(time.time()) + seconds, key, lease))
+
+
+def resolve_screening(key, lease, *, rejected=False, article=None):
+    """拒绝仅保留 URL 哈希，录入与出队使用同一个事务。"""
+    with get_conn() as conn:
+        if rejected:
+            conn.execute(
+                "UPDATE news_screening SET candidate=NULL, retry_at=0 "
+                "WHERE url_hash=? AND retry_at=?", (key, lease))
+            return False
+        deleted = conn.execute(
+            "DELETE FROM news_screening WHERE url_hash=? AND retry_at=?", (key, lease))
+        if deleted.rowcount and article is not None:
+            return insert_news(article, commit=False)
+        return False
+
+
 def should_check_body(url: str) -> bool:
     key = url_key(url)
     return get_conn().execute(
         "SELECT 1 FROM news WHERE url_hash=? UNION ALL "
-        "SELECT 1 FROM body_checks WHERE url_hash=? AND retry_after>? LIMIT 1",
-        (key, key, datetime.now().isoformat()),
+        "SELECT 1 FROM body_checks WHERE url_hash=? AND retry_after>? UNION ALL "
+        "SELECT 1 FROM news_screening WHERE url_hash=? LIMIT 1",
+        (key, key, datetime.now().isoformat(), key),
     ).fetchone() is None
 
 
