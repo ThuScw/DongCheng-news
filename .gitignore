@@ -4,6 +4,12 @@ __pycache__/
 .venv/
 venv/
 
+# 测试缓存与覆盖率报告
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
 # 构建产物
 build/
 dist/
