@@ -313,7 +313,7 @@ def _build_qss() -> str:
         font-weight: 600;
     }
     /* ---------- 输入 ---------- */
-    QLineEdit, QComboBox, QDateEdit, QSpinBox {
+    QLineEdit, QComboBox, QAbstractSpinBox {
         background: @SURFACE@;
         border: 1px solid @BORDER_STRONG@;
         border-radius: 6px;
@@ -335,12 +335,15 @@ def _build_qss() -> str:
         border: none;
         color: @TEXT@;
     }
-    QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QSpinBox:focus {
+    QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus {
         border-color: @GOLD@;
     }
-    QComboBox::drop-down, QDateEdit::drop-down {
+    QAbstractSpinBox > QLineEdit, QAbstractSpinBox > QLineEdit:focus {
+        background: transparent;
         border: none;
-        width: 22px;
+        border-radius: 0;
+        padding: 0;
+        min-height: 0;
     }
     QComboBox QAbstractItemView {
         background: @SURFACE@;
@@ -350,11 +353,6 @@ def _build_qss() -> str:
         selection-background-color: @PRIMARY_SOFT@;
         selection-color: @PRIMARY@;
         outline: none;
-    }
-    QSpinBox::up-button, QSpinBox::down-button {
-        width: 16px;
-        border: none;
-        background: transparent;
     }
     /* ---------- 表格 ---------- */
     QTableView {
@@ -456,17 +454,6 @@ def _build_qss() -> str:
     QCheckBox {
         spacing: 8px;
         color: @TEXT_SOFT@;
-    }
-    QCheckBox::indicator {
-        width: 16px;
-        height: 16px;
-        border: 1px solid @BORDER_STRONG@;
-        border-radius: 4px;
-        background: @SURFACE@;
-    }
-    QCheckBox::indicator:checked {
-        background: @PRIMARY@;
-        border-color: @PRIMARY@;
     }
     QPlainTextEdit#LogView {
         background: #2A2521;

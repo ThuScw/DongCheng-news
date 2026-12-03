@@ -102,6 +102,7 @@ def test_screening_changes_ingestion_and_reuses_rejections(
     assert pipeline.run_cycle()["new"] == 1
     [article] = fresh_db.search_news()
     assert article["url"] == accepted["url"]
+    assert article["llm_decision"] == 1
     assert json.loads(api.call_args_list[0].kwargs["json"]["messages"][1]["content"]) == {
         "标题": accepted["title"], "首段正文": lead,
     }
@@ -158,3 +159,54 @@ def test_fetch_failure_is_automatically_requeued(api, fresh_db, monkeypatch):
     assert api.call_count == 0
     assert pipeline.run_cycle()["new"] == 1
     assert api.call_count == 1
+
+
+def test_upgrade_reviews_old_rows_and_hides_rejected_rows(api, fresh_db, monkeypatch):
+    old = _article("https://example.com/history", "北京东城区社区展览")
+    rejected = _article("https://example.com/ads", "东城区培训班排名")
+    for item in (old, rejected):
+        assert fresh_db.insert_news(item)
+    conn = fresh_db.get_conn()
+    original_id = conn.execute("SELECT id FROM news WHERE url=?", (old["url"],)).fetchone()[0]
+    fresh_db.set_report_excluded(original_id, True)
+    # Recreate the 1.0 columns in an otherwise populated database.
+    with conn:
+        conn.execute("DROP INDEX idx_unscreened_news")
+        conn.execute("ALTER TABLE news DROP COLUMN llm_decision")
+        conn.execute("ALTER TABLE news_screening DROP COLUMN news_id")
+    monkeypatch.setattr(net, "fetch_page", lambda *_a, **_kw:
+                        _page("北京市东城区发生的事情，这是待审核的首段。"))
+    api.side_effect = [_response("1"), _response("0")]
+    gate = screening.NewsScreening.configured()
+    assert gate.review_history() == (2, False)
+    assert gate.review_history() == (0, False)
+    assert api.call_count == 2
+    [kept] = fresh_db.search_news()
+    assert kept["id"] == original_id and kept["llm_decision"] == 1
+    assert kept["excluded_from_report"] == 1
+    assert fresh_db.count_news() == fresh_db.dashboard_stats()["total"] == 1
+    assert fresh_db.daily_counts()[0]["count"] == 1
+    assert all(row["url"] != rejected["url"] for row in fresh_db.latest_news())
+    assert fresh_db.report_rows(old["pub_date"], old["pub_date"]) == []
+    assert fresh_db.exists_news(rejected["url"])
+    assert conn.execute("SELECT llm_decision FROM news WHERE url=?",
+                        (rejected["url"],)).fetchone()[0] == 0
+    assert not fresh_db.insert_news(rejected)
+
+
+def test_history_failure_keeps_row_and_reuses_first_paragraph(api, fresh_db, monkeypatch):
+    item = _article("https://example.com/history", "北京东城区社区展览")
+    fresh_db.insert_news(item)
+    page = Mock(side_effect=[None, _page("北京市东城区社区展览对公众开放。")])
+    monkeypatch.setattr(net, "fetch_page", page)
+    monkeypatch.setattr(screening, "ARTICLE_RETRY_SECONDS", 0)
+    monkeypatch.setattr(screening, "API_RETRY_SECONDS", 0)
+    api.side_effect = [_response(status=402), _response("1")]
+    gate = screening.NewsScreening.configured()
+    for expected_calls in (0, 1):
+        assert gate.review_history() == (0, False)
+        assert fresh_db.search_news()[0]["llm_decision"] is None
+        assert api.call_count == expected_calls
+    assert gate.review_history() == (1, False)
+    assert page.call_count == 2
+    assert fresh_db.search_news()[0]["llm_decision"] == 1

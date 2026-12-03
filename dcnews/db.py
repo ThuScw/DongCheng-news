@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timedelta
 
 from . import config
+from .dates import parse_date_from_url
 
 _local = threading.local()
 
@@ -46,7 +47,8 @@ def init_db():
             fetched_at  TEXT,
             title_hash  TEXT,
             enrich_attempts INTEGER DEFAULT 0,
-            excluded_from_report INTEGER NOT NULL DEFAULT 0
+            excluded_from_report INTEGER NOT NULL DEFAULT 0,
+            llm_decision INTEGER CHECK (llm_decision IN (0, 1))
         );
         CREATE INDEX IF NOT EXISTS idx_pub_date ON news(pub_date);
         CREATE INDEX IF NOT EXISTS idx_source  ON news(source_key);
@@ -62,7 +64,8 @@ def init_db():
             url_hash TEXT PRIMARY KEY,
             source_key TEXT NOT NULL,
             candidate TEXT,
-            retry_at INTEGER NOT NULL DEFAULT 0
+            retry_at INTEGER NOT NULL DEFAULT 0,
+            news_id INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_screening_retry
             ON news_screening(retry_at) WHERE candidate IS NOT NULL;
@@ -82,6 +85,14 @@ def init_db():
                          "INTEGER NOT NULL DEFAULT 0")
             conn.execute("UPDATE news SET enrich_attempts=0 "
                          "WHERE pub_date IS NULL OR pub_date=''")
+        if "llm_decision" not in cols:
+            conn.execute("ALTER TABLE news ADD COLUMN llm_decision INTEGER "
+                         "CHECK (llm_decision IN (0, 1))")
+        queue_cols = {row[1] for row in conn.execute("PRAGMA table_info(news_screening)")}
+        if "news_id" not in queue_cols:
+            conn.execute("ALTER TABLE news_screening ADD COLUMN news_id INTEGER")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_unscreened_news "
+                     "ON news(id) WHERE llm_decision IS NULL")
         rows = conn.execute(
             "SELECT id, title, media FROM news "
             "WHERE title_hash IS NULL OR title_hash = ''").fetchall()
@@ -90,6 +101,24 @@ def init_db():
             ((title_key(row["title"], row["media"]), row["id"]) for row in rows),
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_title_hash ON news(title_hash)")
+        _repair_missing_dates(conn)
+
+
+def _repair_missing_dates(conn):
+    migration = "url_publication_dates_v1"
+    if conn.execute("SELECT 1 FROM state WHERE key=?", (migration,)).fetchone():
+        return
+    rows = conn.execute(
+        "SELECT id, url FROM news WHERE pub_date IS NULL OR pub_date=''"
+    ).fetchall()
+    for row in rows:
+        day, _ = parse_date_from_url(row["url"])
+        if day:
+            conn.execute(
+                "UPDATE news SET pub_date=?, pub_time=COALESCE(NULLIF(pub_time,''), ?) WHERE id=?",
+                (day, day, row["id"]),
+            )
+    conn.execute("INSERT INTO state(key,value) VALUES (?, '1')", (migration,))
 
 
 def url_key(url: str) -> str:
@@ -113,7 +142,7 @@ def title_key(title: str, media: str) -> str:
     return hashlib.md5(payload.encode("utf-8")).hexdigest()
 
 
-def insert_news(item: dict, *, commit=True) -> bool:
+def insert_news(item: dict, *, commit=True, screened=False) -> bool:
     """插入一条新闻；已存在返回 False。
 
     item 字段：url/title/media/source_key/pub_date/pub_time/summary/
@@ -128,10 +157,10 @@ def insert_news(item: dict, *, commit=True) -> bool:
         INSERT OR IGNORE INTO news
         (url_hash, url, title, media, source_key, pub_date, pub_time,
          summary, keyword, match_level, units, category, fetched_at,
-         title_hash)
-        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?
+         title_hash, llm_decision)
+        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
         WHERE (? = '' OR NOT EXISTS (
-            SELECT 1 FROM news WHERE title_hash=? AND pub_date=?
+            SELECT 1 FROM news WHERE title_hash=? AND pub_date=? AND llm_decision IS NOT 0
         )) AND NOT EXISTS (
             SELECT 1 FROM news_screening WHERE url_hash=?
         )
@@ -145,7 +174,7 @@ def insert_news(item: dict, *, commit=True) -> bool:
             "、".join(item.get("units", []) or []),
             item.get("category", ""),
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            h2, pub_date, h2, pub_date, h,
+            h2, 1 if screened else None, pub_date, h2, pub_date, h,
         ),
     )
     if commit:
@@ -164,7 +193,8 @@ def exists_news(url: str) -> bool:
 def is_duplicate_news(item):
     """检查确认入库的 URL 或同媒体、同题、同日稿件。"""
     return get_conn().execute(
-        "SELECT 1 FROM news WHERE url_hash=? OR (title_hash=? AND pub_date=?) LIMIT 1",
+        "SELECT 1 FROM news WHERE url_hash=? OR "
+        "(title_hash=? AND pub_date=? AND llm_decision IS NOT 0) LIMIT 1",
         (url_key(item["url"]), title_key(item["title"], item.get("media")),
          item.get("pub_date") or None),
     ).fetchone() is not None
@@ -174,27 +204,48 @@ def enqueue_screening(rows):
     with get_conn() as conn:
         conn.executemany(
             "INSERT OR IGNORE INTO news_screening(url_hash,source_key,candidate) "
-            "VALUES(?,?,?)", rows)
+            "SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM news WHERE url_hash=?)",
+            ((key, source, candidate, key) for key, source, candidate in rows))
 
 
-def due_screening(source_key=None):
-    sql = ("SELECT url_hash FROM news_screening "
+def enqueue_historical_screening():
+    """将尚无判定的已入库稿件加入队列，保留已有的重试期限。"""
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO news_screening(url_hash,source_key,candidate,news_id)
+            SELECT url_hash, COALESCE(source_key,''), '{}', id
+            FROM news WHERE llm_decision IS NULL
+            ON CONFLICT(url_hash) DO UPDATE SET
+                news_id=excluded.news_id, candidate='{}', retry_at=0
+            WHERE news_screening.news_id IS NULL AND news_screening.candidate IS NOT NULL
+            """)
+
+
+def due_screening(source_key=None, *, historical=False, limit=None):
+    sql = ("SELECT url_hash, news_id FROM news_screening "
            "WHERE candidate IS NOT NULL AND retry_at<=?")
     params = [int(time.time())]
+    sql += " AND news_id IS NOT NULL" if historical else " AND news_id IS NULL"
     if source_key is not None:
         sql += " AND source_key=?"
         params.append(source_key)
-    return get_conn().execute(sql + " ORDER BY retry_at,rowid", params).fetchall()
+    sql += " ORDER BY retry_at,rowid"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(limit)
+    return get_conn().execute(sql, params).fetchall()
 
 
-def claim_screening(key):
+def claim_screening(key, *, historical=False):
     now = int(time.time())
     lease = now + 300
     with get_conn() as conn:
         claimed = conn.execute(
             "UPDATE news_screening SET retry_at=? "
-            "WHERE url_hash=? AND candidate IS NOT NULL AND retry_at<=?",
-            (lease, key, now),
+            "WHERE url_hash=? AND candidate IS NOT NULL AND retry_at<=? "
+            "AND (news_id IS NOT NULL)=?",
+            (lease, key, now, historical),
         )
         if claimed.rowcount:
             row = conn.execute(
@@ -204,12 +255,12 @@ def claim_screening(key):
         return None
 
 
-def defer_screening(key, lease, candidate, seconds):
+def defer_screening(key, lease, candidate, seconds, *, historical=False):
     with get_conn() as conn:
         conn.execute(
             "UPDATE news_screening SET candidate=?, retry_at=? "
-            "WHERE url_hash=? AND retry_at=?",
-            (candidate, int(time.time()) + seconds, key, lease))
+            "WHERE url_hash=? AND retry_at=? AND (news_id IS NOT NULL)=?",
+            (candidate, int(time.time()) + seconds, key, lease, historical))
 
 
 def resolve_screening(key, lease, *, rejected=False, article=None):
@@ -218,13 +269,34 @@ def resolve_screening(key, lease, *, rejected=False, article=None):
         if rejected:
             conn.execute(
                 "UPDATE news_screening SET candidate=NULL, retry_at=0 "
-                "WHERE url_hash=? AND retry_at=?", (key, lease))
+                "WHERE url_hash=? AND retry_at=? AND news_id IS NULL", (key, lease))
             return False
         deleted = conn.execute(
-            "DELETE FROM news_screening WHERE url_hash=? AND retry_at=?", (key, lease))
+            "DELETE FROM news_screening WHERE url_hash=? AND retry_at=? AND news_id IS NULL",
+            (key, lease))
         if deleted.rowcount and article is not None:
-            return insert_news(article, commit=False)
+            return insert_news(article, commit=False, screened=True)
         return False
+
+
+def historical_screening_article(news_id):
+    return get_conn().execute(
+        "SELECT url, title, summary FROM news WHERE id=? AND llm_decision IS NULL",
+        (news_id,),
+    ).fetchone()
+
+
+def resolve_historical_screening(key, lease, news_id, decision):
+    with get_conn() as conn:
+        removed = conn.execute(
+            "DELETE FROM news_screening WHERE url_hash=? AND retry_at=? AND news_id=?",
+            (key, lease, news_id))
+        if not removed.rowcount or decision is None:
+            return False
+        updated = conn.execute(
+            "UPDATE news SET llm_decision=? WHERE id=? AND url_hash=? AND llm_decision IS NULL",
+            (decision, news_id, key))
+        return bool(updated.rowcount)
 
 
 def should_check_body(url: str) -> bool:
@@ -259,7 +331,8 @@ def set_report_excluded(news_id, excluded):
 
 
 def count_news() -> int:
-    return get_conn().execute("SELECT COUNT(*) c FROM news").fetchone()["c"]
+    return get_conn().execute(
+        "SELECT COUNT(*) c FROM news WHERE llm_decision IS NOT 0").fetchone()["c"]
 
 
 # ---------------- 运行状态 ----------------
@@ -285,6 +358,7 @@ def latest_news(n=10):
     return get_conn().execute(
         """
         SELECT * FROM news
+        WHERE llm_decision IS NOT 0
         ORDER BY COALESCE(NULLIF(pub_time,''), pub_date, fetched_at) DESC,
                  id DESC
         LIMIT ?
@@ -298,7 +372,7 @@ def news_between(d_from: str, d_to: str):
     return get_conn().execute(
         """
         SELECT * FROM news
-        WHERE pub_date >= ? AND pub_date <= ?
+        WHERE pub_date >= ? AND pub_date <= ? AND llm_decision IS NOT 0
         ORDER BY pub_date ASC, media ASC, id ASC
         """,
         (d_from, d_to),
@@ -339,6 +413,7 @@ def get_need_enrich(limit=40, max_attempts=None):
         """
         SELECT url, title, summary, pub_date, pub_time FROM news
         WHERE (summary='' OR summary IS NULL OR pub_date='' OR pub_date IS NULL)
+          AND llm_decision IS NOT 0
           AND url IS NOT NULL AND url != ''
           AND COALESCE(enrich_attempts, 0) < ?
         ORDER BY id DESC
@@ -365,7 +440,7 @@ def query_by_date_range(d_from, d_to):
 def query_no_date():
     """无发布日期的条目（导出时用抓取日期兜底）。"""
     return get_conn().execute(
-        "SELECT * FROM news WHERE pub_date='' OR pub_date IS NULL "
+        "SELECT * FROM news WHERE (pub_date='' OR pub_date IS NULL) AND llm_decision IS NOT 0 "
         "ORDER BY id DESC"
     ).fetchall()
 
@@ -378,7 +453,7 @@ _ORDER_EXPR = "COALESCE(NULLIF(pub_time,''), NULLIF(pub_date,''), fetched_at) DE
 def _news_where(text="", *, date_from=None, date_to=None, media=None,
                 level=None, report_only=False) -> tuple:
     """构造筛选条件；片段全部来自固定字符串，值走参数绑定。"""
-    clauses, params = [], []
+    clauses, params = ["llm_decision IS NOT 0"], []
     if text:
         like = f"%{text.strip()}%"
         clauses.append("(title LIKE ? OR summary LIKE ? OR units LIKE ? "
@@ -399,7 +474,7 @@ def _news_where(text="", *, date_from=None, date_to=None, media=None,
     if level:
         clauses.append("match_level = ?")
         params.append(int(level))
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    where = " WHERE " + " AND ".join(clauses)
     return where, params
 
 
@@ -441,7 +516,7 @@ def daily_counts(days=7) -> list:
         f"""
         SELECT pub_date AS day, COUNT(*) AS c
         FROM news
-        WHERE pub_date BETWEEN ? AND ?
+        WHERE pub_date BETWEEN ? AND ? AND llm_decision IS NOT 0
         GROUP BY day
         ORDER BY day ASC
         """,
@@ -465,6 +540,7 @@ def dashboard_stats() -> dict:
           SUM(CASE WHEN pub_date BETWEEN ? AND ? THEN 1 ELSE 0 END) AS week,
           COUNT(DISTINCT NULLIF(media,'')) AS media_count
         FROM news
+        WHERE llm_decision IS NOT 0
         """,
         (d_today, d_week, d_today),
     ).fetchone()
@@ -479,7 +555,7 @@ def dashboard_stats() -> dict:
 def distinct_media() -> list:
     rows = get_conn().execute(
         "SELECT DISTINCT media FROM news "
-        "WHERE media IS NOT NULL AND media != '' ORDER BY media"
+        "WHERE media IS NOT NULL AND media != '' AND llm_decision IS NOT 0 ORDER BY media"
     ).fetchall()
     return [r["media"] for r in rows]
 

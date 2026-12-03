@@ -1,17 +1,15 @@
 # -*- coding: utf-8 -*-
 """设置页：路径、抓取参数与关于信息。"""
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QSizePolicy, QSpinBox, QVBoxLayout, QWidget)
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QPushButton, QScrollArea, QSizePolicy,
+                               QSpinBox, QVBoxLayout, QWidget)
 
-from ... import config, llm_config, sources
+from ... import __version__, config, llm_config, sources
 from .. import GUI_VERSION
 from ..app import open_path
 from ..widgets import Card, InfoRow, PageHeader, SectionTitle
 from .screening_settings import ScreeningSettingsDialog
-
-CLI_VERSION = "1.0"
-
 
 class _PathRow(QWidget):
     """只读路径行：值可选中复制，过长时让出空间，按钮始终保持完整。"""
@@ -34,7 +32,6 @@ class _PathRow(QWidget):
         h.addWidget(value, 1)
         btn = QPushButton("打开")
         btn.setObjectName("Mini")
-        btn.setFixedWidth(60)
         btn.setCursor(Qt.PointingHandCursor)
         btn.setToolTip(f"在文件管理器中打开：{open_target}")
         btn.clicked.connect(lambda: open_path(open_target))
@@ -42,6 +39,8 @@ class _PathRow(QWidget):
 
 
 class SettingsPage(QWidget):
+    screening_saved = Signal()
+
     def __init__(self, ctx, parent=None):
         super().__init__(parent)
         self.setObjectName("PageBody")
@@ -49,8 +48,19 @@ class SettingsPage(QWidget):
         self._build()
 
     def _build(self):
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea(self)
+        scroll.setObjectName("PageScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        outer.addWidget(scroll)
+
+        body = QWidget()
+        body.setObjectName("PageBody")
+        scroll.setWidget(body)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 6, 12)
         lay.setSpacing(16)
 
         lay.addWidget(PageHeader("设置", "本地数据位置与抓取参数"))
@@ -90,6 +100,10 @@ class SettingsPage(QWidget):
         button.clicked.connect(self._open_screening_settings)
         row.addWidget(button)
         card.body.addLayout(row)
+        note = QLabel("启用后会后台补筛库内未校验的稿件，也会筛查后续抓取和补爬的新候选。")
+        note.setObjectName("Faint")
+        note.setWordWrap(True)
+        card.body.addWidget(note)
         self.on_activated()
         return card
 
@@ -110,6 +124,7 @@ class SettingsPage(QWidget):
         dialog = ScreeningSettingsDialog(self.ctx, self)
         if dialog.exec():
             self.on_activated()
+            self.screening_saved.emit()
 
     def _build_crawl_card(self):
         card = Card()
@@ -132,8 +147,8 @@ class SettingsPage(QWidget):
         self._interval_hint = QLabel(
             "修改后对下一次启动的监听生效；当前监听不受影响。")
         self._interval_hint.setObjectName("Faint")
-        h.addWidget(self._interval_hint)
-        h.addStretch(1)
+        self._interval_hint.setWordWrap(True)
+        h.addWidget(self._interval_hint, 1)
         card.body.addWidget(row)
 
         info = InfoRow(
@@ -151,7 +166,7 @@ class SettingsPage(QWidget):
         card = Card()
         card.body.addWidget(SectionTitle("关于"))
         card.body.addWidget(InfoRow("界面版本", GUI_VERSION))
-        card.body.addWidget(InfoRow("命令行版本", CLI_VERSION))
+        card.body.addWidget(InfoRow("命令行版本", __version__))
         card.body.addWidget(InfoRow(
             "数据来源",
             f"{len(sources.ALL_SOURCES)} 个注册源，覆盖检索、列表与电子报"))

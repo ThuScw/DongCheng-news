@@ -1,4 +1,4 @@
 # -*- coding: utf-8 -*-
 """dcnews 桌面界面。"""
 
-GUI_VERSION = "1.0"
+from .. import __version__ as GUI_VERSION

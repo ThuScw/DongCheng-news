@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dcnew"
-version = "1.0"
+version = "1.1"
 description = "北京市东城区新闻监测（桌面版 + CLI，Scrapling + GNE）"
 requires-python = ">=3.9"
 dependencies = [

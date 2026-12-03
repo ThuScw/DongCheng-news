@@ -3,12 +3,15 @@ from types import SimpleNamespace
 import pytest
 from requests import Response
 from scrapling import Selector
+from scrapling.engines.toolbelt.custom import Response as ScraplingResponse
 
 from dcnews import enrich, net, sources
 
 
 @pytest.mark.parametrize(("path", "expected"), [
     ("/news/2026/1124/104085.html", "2026-11-24"),
+    ("/sh/2026/11-22/10736135.shtml", "2026-11-22"),
+    ("/sh/2026/02-30/10736135.shtml", None),
     ("/2026/0902/604632.shtml", "2026-09-02"),
     ("/n2/2026/1202/c82840-41767269.html", "2026-12-02"),
     ("/ywdt/dcyw/202612/t20261202_4963111.html", "2026-12-02"),
@@ -68,6 +71,29 @@ def test_chinanews_beijing_decodes_list_and_article(monkeypatch):
     detail = enrich.enrich_article(article_url, title)
     assert "东城区发布" in detail["content"]
     assert detail["pub_date"] == "2026-11-24"
+
+
+def test_article_parsing_recovers_when_scrapling_cannot_decode_html(monkeypatch):
+    url = "https://news.cnr.cn/dj/sz/20261203/t20261203_527891063.shtml"
+    lead = "北京市东城区开展社区文化活动，居民共同参加。"
+    raw = f"<html><body><article><p>{lead}</p></article></body></html>".encode("gb18030")
+    page = ScraplingResponse(url, raw, 200, "OK", {}, {}, {}, _log=False)
+    with pytest.raises(UnicodeDecodeError):
+        _ = page.html_content
+    monkeypatch.setattr(net, "fetch_page", lambda *_args, **_kwargs: page)
+    result = enrich.enrich_article(url, "东城区社区文化活动")
+    assert result["first_paragraph"] == lead
+    assert result["pub_date"] == "2026-12-03"
+
+
+@pytest.mark.parametrize(("html", "expected"), [
+    ("<div>2026年11月22日 18:32:27　来源：中国新闻网</div>", "2026-11-22 18:32"),
+    ("<div>2026-10-23 16:38 记者：记者甲　编辑：编辑乙</div>", "2026-10-23 16:38"),
+])
+def test_article_header_publication_time(monkeypatch, html, expected):
+    monkeypatch.setattr(net, "fetch_page", lambda *_args, **_kwargs: Selector(content=html))
+    result = enrich.enrich_article("https://example.com/article", "东城区新闻")
+    assert result["pub_time"] == expected
 
 
 def test_beijing_business_canonicalizes_article_links(monkeypatch):

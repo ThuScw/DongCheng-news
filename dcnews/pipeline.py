@@ -18,8 +18,11 @@ MONITOR_WINDOW_DAYS = 3
 
 def _check_body(item, should_stop):
     try:
-        with net.source_requests(should_stop):
-            return enrich_article(item["url"], item["title"], item["summary"])
+        with net.source_requests(should_stop) as requests:
+            detail = enrich_article(item["url"], item["title"], item["summary"])
+        if requests["errors"]:
+            detail["request_error"] = requests["errors"][0]
+        return detail
     except Exception:
         log.warning("正文补查失败：%s", item["url"], exc_info=True)
         return {}
@@ -50,6 +53,8 @@ def _store_items(items, should_stop=None, date_from=None, date_to=None,
 
     unmatched, unavailable = [], []
     body_failed = 0
+    failed_sources = Counter()
+    first_errors = {}
     if candidates:
         with ThreadPoolExecutor(max_workers=config.BODY_SCAN_WORKERS) as executor:
             for it, result in zip(candidates, executor.map(
@@ -59,6 +64,9 @@ def _store_items(items, should_stop=None, date_from=None, date_to=None,
                 if not result.get("content"):
                     unavailable.append(it["url"])
                     body_failed += 1
+                    if error := result.get("request_error"):
+                        failed_sources[it["source_key"]] += 1
+                        first_errors.setdefault(it["source_key"], error)
                     continue
                 item = dict(it, content=result["content"],
                             summary=result["summary"], units=result["units"],
@@ -74,6 +82,9 @@ def _store_items(items, should_stop=None, date_from=None, date_to=None,
                 else:
                     unmatched.append(it["url"])
     db.remember_body_checks(unmatched, unavailable)
+    for key, count in failed_sources.items():
+        log.warning("正文补查请求失败（%s）：%d 篇，首个错误 %s",
+                    key, count, first_errors[key])
 
     eligible = []
     for it in hits:

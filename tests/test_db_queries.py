@@ -53,6 +53,25 @@ def test_date_filter_does_not_treat_fetch_date_as_publish_date(fresh_db):
     assert fresh_db.search_news_count(text="无日期新闻") == 1
 
 
+def test_existing_unknown_dates_are_repaired_from_urls(fresh_db):
+    conn = fresh_db.get_conn()
+    with conn:
+        conn.execute("DELETE FROM state WHERE key='url_publication_dates_v1'")
+    for index, pub_date in ((10, ""), (11, "2026-11-20"), (12, "")):
+        item = _item(index, f"第 {index} 篇稿件", pub_date=pub_date)
+        item["url"] = (f"https://www.chinanews.com.cn/sh/2026/11-22/{index}.shtml"
+                       if index != 12 else "https://example.com/news?id=20261122")
+        item["pub_time"] = ""
+        fresh_db.insert_news(item)
+    fresh_db.init_db()
+    fresh_db.init_db()
+    rows = {row["title"]: row for row in fresh_db.search_news()}
+    assert rows["第 10 篇稿件"]["pub_time"] == "2026-11-22"
+    assert rows["第 10 篇稿件"]["pub_date"] == "2026-11-22"
+    assert rows["第 11 篇稿件"]["pub_date"] == "2026-11-20"
+    assert rows["第 12 篇稿件"]["pub_date"] == ""
+
+
 def test_pagination(fresh_db):
     _seed(fresh_db)
     first = fresh_db.search_news(limit=2, offset=0)

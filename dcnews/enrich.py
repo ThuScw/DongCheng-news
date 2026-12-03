@@ -13,6 +13,7 @@ from datetime import datetime
 from scrapling import Selector
 
 from . import config, db, net
+from .dates import parse_date_from_url
 from .keywords import match_units, match_category
 
 log = logging.getLogger("dcnews")
@@ -52,33 +53,6 @@ def extract_datetime(text: str):
             else:
                 time_s = date_s
             return date_s, time_s
-    return None, None
-
-
-def parse_date_from_url(url: str):
-    """从 URL 路径提取日期（各门户常见模式）。
-
-    只解析 path、不做全 URL 匹配：聚合页链接的查询串里常有长数字 ID
-    （如 baijiahao 的 id=20261024…），全串匹配会造出假日期。
-    年份两侧必须是非数字，避免从长 ID 中间截出 8 位数字。
-    """
-    if not url:
-        return None, None
-    from urllib.parse import urlparse
-    path = urlparse(url).path or ""
-    patterns = (
-        r"(?<!\d)(?P<year>20\d{2})(?P<sep>[-/]?)(?P<month>\d{2})(?P=sep)(?P<day>\d{2})(?!\d)",
-        r"/(?P<year>20\d{2})/(?P<month>\d{2})(?P<day>\d{2})(?=/|[._-]|$)",
-    )
-    for pattern in patterns:
-        m = re.search(pattern, path)
-        if not m:
-            continue
-        y, mo, d = (int(m[key]) for key in ("year", "month", "day"))
-        try:
-            return (datetime(y, mo, d).strftime("%Y-%m-%d"),) * 2
-        except ValueError:
-            continue
     return None, None
 
 
@@ -181,7 +155,12 @@ def enrich_article(url: str, title: str, summary: str = ""):
         page = net.fetch_page(url, retries=1)
         if page is None:
             return out
-        html = page.html_content or ""
+        try:
+            html = page.html_content or ""
+        except UnicodeDecodeError:
+            # 某些网页声明 UTF-8，正文实际采用 GBK/GB18030。
+            html = net.decode_any(page.body)
+            page = Selector(content=html, url=url)
         text_all = page.get_all_text() or ""
     out["page_fetched"] = bool(html)
 
@@ -189,7 +168,7 @@ def enrich_article(url: str, title: str, summary: str = ""):
     d_t = (None, None)
     for meta in page.css("meta"):
         name = (meta.attrib.get("name", "") or meta.attrib.get("property", "")).lower()
-        if name in ("publishdate", "publish-date", "article:published_time",
+        if name in ("publishdate", "publish-date", "pubtime", "publish_time", "article:published_time",
                     "pubdate", "date", "weibo:article:create_at"):
             d_t = extract_datetime(meta.attrib.get("content", ""))
             if d_t[0]:
@@ -206,10 +185,11 @@ def enrich_article(url: str, title: str, summary: str = ""):
                 if d_t[0]:
                     break
         if not d_t[0]:
-            # 独立日期行常紧跟标题，带有时间或来源，避免把正文中的事件日期当成发稿日。
+            # 标题附近的日期行可以带有时间、来源或署名。
             line = re.search(
                 r"^\s*(20\d{2}[-/年.]\d{1,2}[-/月.]\d{1,2}[日]?"
-                r"(?:[ T]+\d{1,2}[:时点]\d{2}分?)?)(?:[ \t]*来源[:：].*)?[ \t]*$",
+                r"(?:[ T]+\d{1,2}[:时点]\d{2}(?::\d{2}|分)?)?)"
+                r"(?:[^\S\n]*(?:来源|记者|编辑|作者)[:：].*)?[^\S\n]*$",
                 head[:600], re.MULTILINE)
             if line:
                 d_t = extract_datetime(line.group(1))

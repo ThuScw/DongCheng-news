@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """主窗口：侧边栏、页面栈、系统托盘与退出流程。"""
 import logging
+import threading
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, QTimer, Qt
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QHBoxLayout,
                                QLabel, QMainWindow, QMenu, QMessageBox,
                                QPushButton, QStackedWidget, QSystemTrayIcon,
                                QVBoxLayout, QWidget)
 
-from .. import config
+from .. import config, llm_config
+from ..screening import NewsScreening
 from . import GUI_VERSION, theme
 from .app import AppContext
 from .pages.dashboard import DashboardPage
@@ -46,6 +48,10 @@ class MainWindow(QMainWindow):
         self._connect()
         self._side_interval.setText(
             f"轮询间隔 {self.ctx.interval_min()} 分钟")
+        self._history_stop = threading.Event()
+        self._history_timer = QTimer(self, singleShot=True)
+        self._history_timer.timeout.connect(self._start_history_review)
+        self._history_timer.start(0)
 
     # ---------------- 界面 ----------------
 
@@ -178,6 +184,8 @@ class MainWindow(QMainWindow):
         self.ctx.monitor.state_changed.connect(self._on_monitor_state)
         self.ctx.monitor.finished.connect(self._finish_quit)
         self.ctx.jobs.busy_changed.connect(self._finish_quit)
+        self.ctx.history_jobs.busy_changed.connect(self._finish_quit)
+        self._pages["settings"].screening_saved.connect(self._history_settings_changed)
         self.ctx.monitor.heartbeat.connect(
             lambda stamp: self._side_heartbeat.setText(f"最近成功响应 {stamp}"))
         self.ctx.interval_changed.connect(
@@ -185,8 +193,13 @@ class MainWindow(QMainWindow):
                 f"轮询间隔 {minutes} 分钟"))
         self._pages["dashboard"].open_news_requested.connect(
             lambda: self._switch_page(1))
+        self._pages["dashboard"].open_news_day_requested.connect(self._open_news_day)
 
     # ---------------- 导航 ----------------
+
+    def _open_news_day(self, day):
+        self._pages["news"].set_day_filter(day)
+        self._switch_page(1)
 
     def _switch_page(self, index):
         if index < 0 or index >= self._stack.count():
@@ -197,6 +210,49 @@ class MainWindow(QMainWindow):
         handler = getattr(page, "on_activated", None)
         if handler:
             handler()
+
+    # ---------------- 历史稿件筛查 ----------------
+
+    def _history_settings_changed(self):
+        self._history_stop.set()
+        self._history_timer.start(0)
+
+    def _start_history_review(self):
+        if self._quitting:
+            return
+        if self.ctx.history_jobs.is_busy():
+            self._history_timer.start(1_000)
+            return
+        self._history_timer.start(60_000)
+        try:
+            settings = llm_config.load_settings()
+            if not settings.enabled:
+                return
+            settings.endpoint()
+        except (OSError, ValueError):
+            return
+        self._history_stop = threading.Event()
+        gate = NewsScreening(settings, self._history_stop.is_set)
+        self.ctx.history_jobs.submit(gate.review_history, on_done=self._history_review_done,
+                                     on_error=self._history_review_error)
+
+    def _history_review_done(self, result):
+        if self._quitting:
+            return
+        reviewed, has_more = result
+        if reviewed:
+            current = self._stack.currentWidget()
+            if current is self._pages["news"]:
+                current.refresh_history()
+            elif current is self._pages["dashboard"]:
+                current.refresh_all()
+        delay = 0 if has_more or self._history_stop.is_set() else 60_000
+        self._history_timer.start(delay)
+
+    def _history_review_error(self, error):
+        logger.error("历史稿件筛查任务失败：\n%s", error)
+        if not self._quitting:
+            self._history_timer.start(0 if self._history_stop.is_set() else 60_000)
 
     # ---------------- 监听状态 ----------------
 
@@ -248,7 +304,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._quitting:
-            if self.ctx.monitor.is_active() or self.ctx.jobs.is_busy():
+            if (self.ctx.monitor.is_active() or self.ctx.jobs.is_busy()
+                    or self.ctx.history_jobs.is_busy()):
                 event.ignore()
             else:
                 event.accept()
@@ -276,6 +333,8 @@ class MainWindow(QMainWindow):
             return
         self._quitting = True
         self.ctx.stop_jobs.set()
+        self._history_stop.set()
+        self._history_timer.stop()
         self.setEnabled(False)
         if self.ctx.monitor.is_running():
             self.ctx.monitor.stop()
@@ -283,7 +342,7 @@ class MainWindow(QMainWindow):
 
     def _finish_quit(self, _busy=None):
         if (self._quitting and not self.ctx.monitor.is_active()
-                and not self.ctx.jobs.is_busy()):
+                and not self.ctx.jobs.is_busy() and not self.ctx.history_jobs.is_busy()):
             QApplication.quit()
 
     def resume_monitoring(self):
@@ -296,12 +355,15 @@ class MainWindow(QMainWindow):
         self._shutdown_done = True
         self._quitting = True
         self.ctx.stop_jobs.set()
+        self._history_stop.set()
+        self._history_timer.stop()
         if self.ctx.monitor.is_running():
             self._side_pill.set_state(False, "正在安全停止…")
             self.ctx.monitor.stop()
         if self.ctx.monitor.is_active():
             self.ctx.monitor.wait(-1)
         self.ctx.jobs.wait(-1)
+        self.ctx.history_jobs.wait(-1)
         if self._tray is not None:
             self._tray.hide()
         logger.info("界面退出，数据目录：%s", config.HOME)

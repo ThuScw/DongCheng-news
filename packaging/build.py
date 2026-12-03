@@ -9,6 +9,7 @@
 import argparse
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PKG = Path(__file__).resolve().parent
 DIST = ROOT / "dist"
 APP_DIR = DIST / "DongChengNews"
+APP_VERSION = runpy.run_path(str(ROOT / "dcnews" / "__init__.py"))["__version__"]
 ISCC_CANDIDATES = (
     Path(os.environ.get("INNO_SETUP", "")) if os.environ.get("INNO_SETUP") else None,
     Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
@@ -87,7 +89,7 @@ def selftest(online):
 def build_installer():
     iscc = find_iscc()
     run([str(iscc), str(PKG / "dcnew.iss")], cwd=PKG)
-    setup = DIST / "DongChengNews-Setup-1.0.exe"
+    setup = DIST / f"DongChengNews-Setup-{APP_VERSION}.exe"
     if not setup.exists():
         raise SystemExit("安装包未生成，请检查 ISCC 输出。")
     print(f"\n安装包：{setup}")

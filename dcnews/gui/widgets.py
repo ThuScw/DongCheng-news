@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """通用界面组件：页头、卡片、统计卡、状态、徽章、趋势图、空状态。"""
 from datetime import datetime
+from math import ceil
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
                                QSizePolicy, QToolTip, QVBoxLayout, QWidget)
@@ -232,11 +233,23 @@ class EmptyState(QWidget):
 class TrendChart(QWidget):
     """近 N 天发稿量柱状图（自绘，无额外依赖）。"""
 
+    day_clicked = Signal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._data = []
         self.setMinimumHeight(150)
         self.setMouseTracking(True)
+
+    def _plot(self):
+        return QRectF(8, 22, max(1, self.width() - 16), self.height() - 48)
+
+    def _day_at(self, pos):
+        plot = self._plot()
+        if self._data and plot.left() <= pos.x() < plot.right():
+            index = int((pos.x() - plot.left()) * len(self._data) / plot.width())
+            return self._data[index]
+        return None
 
     def set_data(self, data):
         """data: [{"label": "10-20", "count": 3, "full": "2026-10-20"}]"""
@@ -246,38 +259,39 @@ class TrendChart(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        w, h = self.width(), self.height()
         p.fillRect(self.rect(), QColor("transparent"))
         if not self._data:
             p.setPen(QColor(theme.MUTED_LIGHT))
             p.setFont(theme.ui_font(10))
             p.drawText(self.rect(), Qt.AlignCenter, "暂无趋势数据")
             return
-        left, right, top, bottom = 8, 8, 22, 26
-        chart_w = max(10, w - left - right)
-        chart_h = max(10, h - top - bottom)
+        plot = self._plot()
+        left, right = plot.left(), plot.right()
+        chart_h = plot.height()
         max_v = max(1, max(d["count"] for d in self._data))
-        base_y = top + chart_h
+        base_y = plot.bottom()
         # 一条中位虚线 + 实线基线，避免网格喧宾夺主
         grid_pen = QPen(QColor(theme.BORDER))
         grid_pen.setWidthF(1)
         grid_pen.setStyle(Qt.DashLine)
         p.setPen(grid_pen)
-        mid_y = top + chart_h / 2
-        p.drawLine(int(left), int(mid_y), int(w - right), int(mid_y))
+        mid_y = plot.center().y()
+        p.drawLine(int(left), int(mid_y), int(right), int(mid_y))
         p.setPen(QPen(QColor(theme.BORDER_STRONG), 1))
-        p.drawLine(int(left), int(base_y), int(w - right), int(base_y))
+        p.drawLine(int(left), int(base_y), int(right), int(base_y))
         # 柱
         n = len(self._data)
-        slot = chart_w / n
-        bar_w = min(20.0, max(8.0, slot * 0.32))
+        slot = plot.width() / n
+        bar_w = min(20.0, slot * 0.55)
         label_font = theme.ui_font(9)
         count_font = theme.ui_font(9)
         count_font.setBold(True)
+        p.setFont(label_font)
+        label_width = p.fontMetrics().horizontalAdvance("00-00") + 6
+        label_step = max(1, ceil(label_width / slot))
         for i, d in enumerate(self._data):
             cx = left + slot * i + slot / 2
-            bh = chart_h * d["count"] / max_v if max_v else 0
-            bh = max(2.0, bh) if d["count"] else 2.0
+            bh = max(2.0, chart_h * d["count"] / max_v)
             rect = QRectF(cx - bar_w / 2, base_y - bh, bar_w, bh)
             color = QColor(theme.GOLD if i == n - 1 else theme.PRIMARY)
             if d["count"] == 0:
@@ -288,26 +302,30 @@ class TrendChart(QWidget):
             if d["count"]:
                 p.setPen(QColor(theme.MUTED))
                 p.setFont(count_font)
-                p.drawText(QRectF(cx - slot / 2, rect.top() - 18, slot, 16),
-                           Qt.AlignCenter, str(d["count"]))
-            p.setPen(QColor(theme.MUTED_LIGHT))
-            p.setFont(label_font)
-            p.drawText(QRectF(cx - slot / 2, base_y + 6, slot, 18),
-                       Qt.AlignCenter, d["label"])
+                count = str(d["count"])
+                if p.fontMetrics().horizontalAdvance(count) + 2 <= slot:
+                    p.drawText(QRectF(cx - slot / 2, rect.top() - 18, slot, 16),
+                               Qt.AlignCenter, count)
+            if (n - 1 - i) % label_step == 0:
+                p.setPen(QColor(theme.MUTED_LIGHT))
+                p.setFont(label_font)
+                x = min(max(0, cx - label_width / 2), self.width() - label_width)
+                p.drawText(QRectF(x, base_y + 6, label_width, 18), Qt.AlignCenter, d["label"])
 
     def mouseMoveEvent(self, event):
-        if not self._data:
-            return
-        left, right = 6, 6
-        chart_w = max(10, self.width() - left - right)
-        slot = chart_w / len(self._data)
-        idx = int((event.position().x() - left) // slot)
-        if 0 <= idx < len(self._data):
-            d = self._data[idx]
-            full = d.get("full") or d["label"]
+        if day := self._day_at(event.position()):
+            self.setCursor(Qt.PointingHandCursor)
             QToolTip.showText(event.globalPosition().toPoint(),
-                              f"{full}：{d['count']} 条", self)
+                              f"{day['full']}：{day['count']} 条", self)
+        else:
+            self.unsetCursor()
+            QToolTip.hideText()
         super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and (day := self._day_at(event.position())):
+            self.day_clicked.emit(day["full"])
+        super().mouseReleaseEvent(event)
 
 
 def format_count(n) -> str:

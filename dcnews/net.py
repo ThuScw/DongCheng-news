@@ -5,6 +5,7 @@ Scrapling 为核心抓取引擎（https://github.com/D4Vinci/Scrapling），
 其自适应选择器可在页面结构微调时保持解析稳定。
 """
 import logging
+import sys
 import threading
 import time
 import random
@@ -12,12 +13,16 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import requests
+from curl_cffi import CurlECode, CurlError, CurlOpt, ffi
+from curl_cffi.requests import Session as CurlSession
 from scrapling import Fetcher
+from scrapling.engines.toolbelt.custom import Response
 
 from . import config
 
-# 屏蔽 Scrapling 每次请求的 INFO/WARNING 输出，保持日志干净
-logging.getLogger("scrapling").setLevel(logging.ERROR)
+log = logging.getLogger("dcnews")
+# Scrapling 会给每次抓取失败单独写日志，最终结果由 _request 统一记录。
+logging.getLogger("scrapling").setLevel(logging.CRITICAL)
 logging.getLogger("curl_cffi").setLevel(logging.ERROR)
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -27,6 +32,8 @@ _local = threading.local()
 
 # 中新社北京分社的正文和频道采用 GBK 标准的中文编码。
 _HTML_ENCODINGS = {"www.bj.chinanews.com.cn": "gb18030"}
+_CA_ERRORS = (CurlECode.PEER_FAILED_VERIFICATION, CurlECode.SSL_CACERT_BADFILE)
+_CURLSSLOPT_NATIVE_CA = 1 << 4
 
 
 @contextmanager
@@ -63,15 +70,39 @@ def request_error_count():
     return len(status["errors"]) if status else 0
 
 
-def _request(operation, retries):
+def _request_failure(exc):
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        status = exc.response.status_code
+        return f"HTTP {status}", status in (408, 425) or status >= 500
+    if isinstance(exc, CurlError):
+        message = {
+            CurlECode.PEER_FAILED_VERIFICATION: "TLS 证书验证失败",
+            CurlECode.SSL_CACERT_BADFILE: "无法读取 TLS CA 证书文件",
+            CurlECode.OPERATION_TIMEDOUT: "连接或读取超时",
+            CurlECode.COULDNT_CONNECT: "连接失败",
+            CurlECode.COULDNT_RESOLVE_HOST: "域名解析失败",
+        }.get(exc.code, f"网络请求失败（curl {exc.code}）")
+        return message, exc.code not in _CA_ERRORS
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "TLS 证书验证失败", False
+    if isinstance(exc, requests.Timeout):
+        return "连接或读取超时", True
+    return type(exc).__name__, True
+
+
+def _request(url, operation, retries):
     for attempt in range(retries + 1):
         if request_cancelled():
             return None
         try:
             result = operation()
         except Exception as exc:
-            if attempt == retries:
-                record_request(f"{type(exc).__name__}: {exc}")
+            message, retry = _request_failure(exc)
+            if not retry or attempt == retries:
+                target = urlsplit(url)
+                error = f"{message}：{target.hostname or ''}{target.path or '/'}"
+                record_request(error)
+                log.debug("抓取请求失败：%s", error)
                 return None
             if not request_cancelled():
                 time.sleep(1 + random.random())
@@ -89,6 +120,21 @@ def get_fetcher() -> Fetcher:
     return fetcher
 
 
+def _fetch_with_windows_ca(url, timeout):
+    # 只用 Windows 信任库重试，避免再次加载原本无法读取的 CA 文件。
+    with CurlSession(verify=True, curl_options={
+        CurlOpt.CAINFO: ffi.NULL,
+        CurlOpt.PROXY_CAINFO: ffi.NULL,
+        CurlOpt.SSL_OPTIONS: _CURLSSLOPT_NATIVE_CA,
+        CurlOpt.PROXY_SSL_OPTIONS: _CURLSSLOPT_NATIVE_CA,
+    }) as session:
+        response = session.get(url, timeout=timeout, headers={"User-Agent": UA},
+                               allow_redirects="safe")
+        return Response(response.url, response.content, response.status_code,
+                        response.reason, {}, dict(response.headers), {},
+                        encoding=response.encoding, _log=False)
+
+
 def fetch_page(url: str, retries: int = 2, timeout: int = None):
     """抓取页面，按站点所需编码返回 Scrapling 页面对象。"""
     encoding = _HTML_ENCODINGS.get(urlsplit(url).hostname)
@@ -98,12 +144,21 @@ def fetch_page(url: str, retries: int = 2, timeout: int = None):
 
     def fetch():
         # 统一由 _request 重试，使停止请求能在两次尝试之间生效。
-        page = get_fetcher().get(url, timeout=timeout, retries=1)
-        if not page.status or page.status >= 400:
-            raise RuntimeError(f"HTTP {page.status}")
+        try:
+            page = get_fetcher().get(url, timeout=timeout, retries=1)
+        except CurlError as exc:
+            if sys.platform != "win32" or exc.code not in _CA_ERRORS or request_cancelled():
+                raise
+            page = _fetch_with_windows_ca(url, timeout)
+        if page.status >= 400:
+            response = requests.Response()
+            response.status_code = page.status
+            raise requests.HTTPError(response=response)
+        if not page.status:
+            raise requests.ConnectionError()
         return page
 
-    return _request(fetch, retries)
+    return _request(url, fetch, retries)
 
 
 def fetch_page_decoded(url, encoding="gb18030", retries=1, timeout=None):
@@ -118,7 +173,7 @@ def fetch_page_decoded(url, encoding="gb18030", retries=1, timeout=None):
         response.encoding = encoding
         return Selector(content=response.text)
 
-    return _request(fetch, retries)
+    return _request(url, fetch, retries)
 
 
 def get_session() -> requests.Session:
@@ -147,7 +202,7 @@ def get_json(url: str, params=None, post_json=None, retries: int = 2,
         response.raise_for_status()
         return response.json()
 
-    return _request(fetch, retries)
+    return _request(url, fetch, retries)
 
 
 def clean_text(s: str) -> str:
@@ -186,7 +241,8 @@ def referer_for(url: str) -> str:
 
 
 def fetch_page_with_referer(url: str, encoding: str = "",
-                            retries: int = 2, timeout: int = None):
+                            retries: int = 2, timeout: int = None, *,
+                            edition_may_be_absent: bool = False):
     """抓取需要 Referer 的电子报页面。
 
     返回 (html 文本, Scrapling Selector) 元组；encoding 为空时自动探测
@@ -199,6 +255,8 @@ def fetch_page_with_referer(url: str, encoding: str = "",
     def fetch():
         response = get_session().get(
             url, timeout=timeout, headers={"Referer": ref} if ref else {})
+        if edition_may_be_absent and response.status_code == 404:
+            return None, None
         response.raise_for_status()
         if encoding:
             response.encoding = encoding
@@ -207,7 +265,7 @@ def fetch_page_with_referer(url: str, encoding: str = "",
             text = decode_any(response.content)
         return text, Selector(content=text)
 
-    return _request(fetch, retries) or (None, None)
+    return _request(url, fetch, retries) or (None, None)
 
 
 def decode_any(raw: bytes) -> str:

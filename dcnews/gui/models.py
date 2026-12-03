@@ -15,10 +15,11 @@ LEVEL_META = {
 }
 
 SOURCE_KIND = {"search": "检索", "list": "列表", "epaper": "电子报"}
+LLM_STATUS = {None: ("未校验", "gray"), 1: ("已通过", "green"), 0: ("未通过", "danger")}
 
 
 class NewsTableModel(QAbstractTableModel):
-    HEADERS = ["日期", "媒体", "标题", "级别", "分类"]
+    HEADERS = ["日期", "媒体", "标题", "级别", "分类", "LLM 校验"]
 
     def __init__(self, rows=None, parent=None):
         super().__init__(parent)
@@ -49,7 +50,7 @@ class NewsTableModel(QAbstractTableModel):
         if role == Qt.DisplayRole:
             return self.HEADERS[section]
         if role == Qt.TextAlignmentRole:
-            if section in (0, 3, 4):
+            if section in (0, 3, 4, 5):
                 return int(Qt.AlignCenter)
             return int(Qt.AlignLeft | Qt.AlignVCenter)
         return None
@@ -70,10 +71,14 @@ class NewsTableModel(QAbstractTableModel):
                 return None
             if col == 4:
                 return r.get("category") or "综合"
+            if col == 5:
+                return LLM_STATUS[r.get("llm_decision")][0]
         if role == PILL_ROLE and col == 3:
             level = int(r.get("match_level") or 0)
             meta = LEVEL_META.get(level)
             return (meta[0], meta[1]) if meta else ("未分级", "gray")
+        if role == PILL_ROLE and col == 5:
+            return LLM_STATUS[r.get("llm_decision")]
         if role == Qt.ToolTipRole:
             if col == 2:
                 return r.get("title") or ""
@@ -84,7 +89,7 @@ class NewsTableModel(QAbstractTableModel):
             if col == 1:
                 return r.get("media") or ""
         if role == Qt.TextAlignmentRole:
-            if col in (0, 3, 4):
+            if col in (0, 3, 4, 5):
                 return int(Qt.AlignCenter)
             return int(Qt.AlignVCenter | Qt.AlignLeft)
         if role == Qt.ForegroundRole and col in (0, 4):

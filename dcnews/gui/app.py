@@ -27,6 +27,7 @@ class AppContext(QObject):
         self.settings = QSettings("DongChengNews", "DongChengNews-GUI")
         self.monitor = workers.MonitorController(self)
         self.jobs = workers.JobRunner(self, max_threads=2)
+        self.history_jobs = workers.JobRunner(self, max_threads=1)
         self.log_bridge = workers.QtLogBridge()
         self.health_results = []
         self.health_summary = {}

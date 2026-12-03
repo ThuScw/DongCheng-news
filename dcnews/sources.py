@@ -33,7 +33,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 
 from . import config, net
-from .enrich import parse_date_from_url
+from .dates import parse_date_from_url
 from .keywords import is_dongcheng
 
 # ---------- 统一工具 ----------
@@ -924,7 +924,7 @@ class Crntt(ListSource):
     """中评网（中国评论通讯社）。"""
     key = "crntt"
     media = "中评网"
-    pages = ["http://www.crntt.com/"]
+    pages = ["https://www.crntt.com/"]
     domain = "crntt.com"
 
 
@@ -1130,7 +1130,8 @@ class BjdEpaperSource:
             return BjdEpaperSource._cache[ck]
         before = net.request_error_count()
         url = self._edition_url(d)
-        html, _ = net.fetch_page_with_referer(url)
+        html, _ = net.fetch_page_with_referer(
+            url, edition_may_be_absent=self._paper == "bjqn" and d.weekday() >= 5)
         if not html or len(html) < 2000:
             return []  # 当日版未上线/休刊：不缓存，下周期重试
         date_s = d.strftime("%Y-%m-%d")

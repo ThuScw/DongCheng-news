@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timedelta
 
 from PySide6.QtCore import QDate, QTimer, Qt, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QDateEdit, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QDialog,
                                QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout,
                                QHeaderView, QLabel, QMessageBox,
                                QProgressBar, QPushButton, QScrollArea,
@@ -21,6 +21,7 @@ logger = logging.getLogger("dcnews.gui")
 
 class DashboardPage(QWidget):
     open_news_requested = Signal()
+    open_news_day_requested = Signal(str)
 
     def __init__(self, ctx, parent=None):
         super().__init__(parent)
@@ -127,13 +128,21 @@ class DashboardPage(QWidget):
     def _build_trend_card(self):
         card = Card()
         head = QHBoxLayout()
-        head.addWidget(SectionTitle("近 7 天发稿量"))
+        head.addWidget(SectionTitle("发稿量"))
         head.addStretch(1)
-        hint = QLabel("按发布日期统计，含今日")
+        hint = QLabel("按发布日期统计 · 点击柱子查看当天新闻")
         hint.setObjectName("Faint")
+        hint.setWordWrap(True)
         head.addWidget(hint)
+        self._trend_range = QComboBox()
+        self._trend_range.setAccessibleName("发稿量统计范围")
+        self._trend_range.addItem("近 7 天", 7)
+        self._trend_range.addItem("近 30 天", 30)
+        head.addWidget(self._trend_range)
         card.body.addLayout(head)
         self._chart = TrendChart()
+        self._chart.day_clicked.connect(self.open_news_day_requested.emit)
+        self._trend_range.currentIndexChanged.connect(self._refresh_trend)
         card.body.addWidget(self._chart)
         return card
 
@@ -153,6 +162,7 @@ class DashboardPage(QWidget):
         self._model = NewsTableModel()
         self._table = QTableView()
         self._table.setModel(self._model)
+        self._table.setColumnHidden(5, True)
         self._table.setShowGrid(False)
         self._table.setFocusPolicy(Qt.NoFocus)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -227,7 +237,7 @@ class DashboardPage(QWidget):
         self._stats.set_value(
             "media", format_count(stats.get("media_count", 0)), "有产出的媒体")
 
-        self._chart.set_data(self._trend_data())
+        self._refresh_trend()
         try:
             rows = db.search_news(limit=8)
         except Exception:
@@ -235,20 +245,21 @@ class DashboardPage(QWidget):
             rows = []
         self._model.set_rows(rows)
 
-    def _trend_data(self):
+    def _refresh_trend(self):
+        days = self._trend_range.currentData()
         try:
-            raw = {r["day"]: int(r["count"]) for r in db.daily_counts(7)}
+            raw = {r["day"]: int(r["count"]) for r in db.daily_counts(days)}
         except Exception:
             logger.exception("读取趋势数据失败")
             raw = {}
         today = datetime.now().date()
         data = []
-        for i in range(6, -1, -1):
+        for i in range(days - 1, -1, -1):
             day = today - timedelta(days=i)
             key = day.strftime("%Y-%m-%d")
             data.append({"label": day.strftime("%m-%d"), "full": key,
                          "count": raw.get(key, 0)})
-        return data
+        self._chart.set_data(data)
 
     # ---------------- 监听控制 ----------------
 
@@ -381,20 +392,26 @@ class DashboardPage(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle(title)
         form = QFormLayout(dialog)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        dialog.setMinimumWidth(330)
         first = QDateEdit(start, dialog)
-        last = QDateEdit(end, dialog)
-        for picker in (first, last):
+        last = None if start_only else QDateEdit(end, dialog)
+        pickers = (first,) if last is None else (first, last)
+        for picker in pickers:
             picker.setCalendarPopup(True)
             picker.setDisplayFormat("yyyy-MM-dd")
+            picker.setMinimumWidth(136)
             picker.setMaximumDate(end)
         form.addRow("起始日期", first)
-        if start_only:
+        if last is None:
             first.setMinimumDate(end.addDays(1 - config.MAX_BACKFILL_DAYS))
         else:
             form.addRow("结束日期", last)
             last.setMinimumDate(first.date())
             first.dateChanged.connect(last.setMinimumDate)
-            form.addRow(QLabel("仅导出发布日期已知且纳入周报的稿件。"))
+            note = QLabel("仅导出发布日期已知且纳入周报的稿件。")
+            note.setWordWrap(True)
+            form.addRow(note)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Ok).setText("确定")
         buttons.button(QDialogButtonBox.Cancel).setText("取消")
@@ -402,7 +419,8 @@ class DashboardPage(QWidget):
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec():
-            return first.date().toString(Qt.ISODate), last.date().toString(Qt.ISODate)
+            last_date = last.date() if last is not None else end
+            return first.date().toString(Qt.ISODate), last_date.toString(Qt.ISODate)
         return None
 
     # ---------------- 监听信号 ----------------

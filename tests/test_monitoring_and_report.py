@@ -4,6 +4,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
+import requests
+from curl_cffi import CurlECode, CurlError
 from openpyxl import load_workbook
 from scrapling import Selector
 
@@ -70,6 +72,73 @@ def test_partial_request_failure_preserves_candidates(monkeypatch):
     assert len(items) == 1
     assert outcome["partial"]
     assert "HTTP 503" in outcome["error"]
+
+
+def test_forbidden_search_is_not_retried_and_keeps_other_results(monkeypatch):
+    calls = []
+
+    def post(url, *, json, **_kwargs):
+        calls.append(json["word"])
+        response = requests.Response()
+        response.url = url
+        response.status_code = 403 if json["word"] == "北京东城" else 200
+        response._content = b'{"data":{"list":[{"contId":123,"name":"Beijing Dongcheng"}]}}'
+        return response
+
+    monkeypatch.setattr(net, "get_session", lambda: SimpleNamespace(post=post))
+    items, outcome = sources.collect_source(sources.ThepaperSearch(), max_pages=1)
+    assert calls == ["北京东城", "东城区"]
+    assert len(items) == 1 and outcome["partial"]
+    assert "HTTP 403：api.thepaper.cn/search/web/news" in outcome["error"]
+
+
+def test_missing_beijing_youth_daily_weekend_edition(monkeypatch):
+    paper = sources.BjdEpaperSource("test_bjqn", "bqbdzb.bjd.com.cn", "bjqn", "北京青年报")
+    checked = []
+
+    def get(url, **_kwargs):
+        checked.append(url)
+        response = requests.Response()
+        response.status_code = 404
+        response.url = url
+        return response
+
+    monkeypatch.setattr(net, "get_session", lambda: SimpleNamespace(get=get))
+    _, weekend = sources.collect_source(paper, "2026-10-31", "2026-10-31")
+    _, weekday = sources.collect_source(paper, "2026-11-02", "2026-11-02")
+    assert len(checked) == 2
+    assert not weekend["error"]
+    assert "HTTP 404：" in weekday["error"]
+
+
+def test_certificate_fallback_keeps_verification_and_reports_failure(monkeypatch):
+    url = "https://example.com/news?sign=private"
+    options = []
+
+    def fail(*_args, **_kwargs):
+        raise CurlError("untrusted issuer", code=CurlECode.PEER_FAILED_VERIFICATION)
+
+    class VerifiedSession:
+        def __init__(self, **kwargs):
+            options.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        get = fail
+
+    monkeypatch.setattr(net.sys, "platform", "win32")
+    monkeypatch.setattr(net, "CurlSession", VerifiedSession)
+    monkeypatch.setattr(net, "get_fetcher", lambda: SimpleNamespace(get=fail))
+    with net.source_requests() as outcome:
+        assert net.fetch_page(url) is None
+    assert len(options) == 1
+    assert options[0]["verify"] is True
+    assert options[0]["curl_options"][net.CurlOpt.SSL_OPTIONS] == 1 << 4
+    assert outcome["errors"] == ["TLS 证书验证失败：example.com/news"]
 
 
 @pytest.mark.parametrize("fragment", [
