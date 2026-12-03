@@ -12,7 +12,7 @@ def _imports_step():
     modules = [
         "dcnews.config", "dcnews.db", "dcnews.net", "dcnews.sources",
         "dcnews.pipeline", "dcnews.enrich", "dcnews.exporter",
-        "dcnews.health", "dcnews.daemon",
+        "dcnews.health",
         "dcnews.gui.theme", "dcnews.gui.main_window", "dcnews.gui.ipc",
     ]
     for name in modules:

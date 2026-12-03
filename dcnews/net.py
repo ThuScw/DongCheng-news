@@ -112,7 +112,7 @@ def _request(url, operation, retries):
 
 
 def get_fetcher() -> Fetcher:
-    """每线程一个 Fetcher：doctor 的并发探测不共享连接/会话状态。"""
+    """每线程一个 Fetcher，并发探测不共享连接或会话状态。"""
     fetcher = getattr(_local, "fetcher", None)
     if fetcher is None:
         fetcher = Fetcher()

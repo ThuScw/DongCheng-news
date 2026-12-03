@@ -11,7 +11,7 @@
 import os
 import re
 import tempfile
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, Side
@@ -56,17 +56,6 @@ def _dedupe_rows(rows):
         seen.add(key)
         out.append(r)
     return out
-
-
-def weekly_range(days=7):
-    today = datetime.now().date()
-    return (today - timedelta(days=days - 1)).isoformat(), today.isoformat()
-
-
-def fetch_weekly_rows(days=7):
-    """最近 days 天（含今日）可列入周报的新闻。"""
-    d_from, d_to = weekly_range(days)
-    return _dedupe_rows(db.report_rows(d_from, d_to)), d_from, d_to
 
 
 def build_sheet(rows, d_from, d_to, title=None):
@@ -142,15 +131,13 @@ def default_report_path(date_from=None, date_to=None):
     return os.path.join(config.EXPORT_DIR, f"东城区新闻发稿统计_{suffix}.xlsx")
 
 
-def export_range(date_from=None, date_to=None, out_path=None, quiet=False,
+def export_range(date_from=None, date_to=None, out_path=None,
                  *, text="", media=None, level=None):
     """导出给定发布日期区间与筛选条件内的稿件，返回文件路径。"""
     db.init_db()
     rows = _dedupe_rows(db.report_rows(
         date_from, date_to, text=text, media=media, level=level))
     if not rows:
-        if not quiet:
-            print("所选范围内没有符合条件且发布日期已知的稿件。")
         return None
     d_from = date_from or rows[0]["pub_date"]
     d_to = date_to or rows[-1]["pub_date"]
@@ -167,18 +154,4 @@ def export_range(date_from=None, date_to=None, out_path=None, quiet=False,
     finally:
         if os.path.exists(temporary_path):
             os.unlink(temporary_path)
-    if not quiet:
-        print(f"已导出：{out_path}")
-        print(f"统计区间：{d_from} ~ {d_to}，共 {len(rows)} 条")
-        by_media = {}
-        for r in rows:
-            k = r.get("media") or r.get("source_key")
-            by_media[k] = by_media.get(k, 0) + 1
-        for k, v in sorted(by_media.items(), key=lambda x: -x[1]):
-            print(f"  {k}: {v} 条")
     return out_path
-
-
-def export_weekly(days=7, out_path=None, quiet=False):
-    """生成最近一周的统计 Excel。返回文件路径。"""
-    return export_range(*weekly_range(days), out_path=out_path, quiet=quiet)

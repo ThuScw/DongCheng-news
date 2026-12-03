@@ -40,6 +40,11 @@ class Empty(sources.ListSource):
         return Selector(content="<html><p>没有新稿件</p></html>")
 
 
+def test_source_checkout_keeps_existing_data_root(monkeypatch):
+    monkeypatch.delenv("DCNEW_HOME")
+    assert Path(config._resolve_home()) == Path(__file__).resolve().parents[1]
+
+
 def test_failed_requests_do_not_refresh_monitor_checkpoint(monkeypatch, fresh_db):
     previous = "2026-01-01 12:00:00"
     fresh_db.set_state("last_heartbeat", previous)
@@ -93,7 +98,6 @@ def test_health_distinguishes_listing_from_readable_articles(monkeypatch):
     [result], summary = health.check_all(workers=1)
     assert (result["count"], result["hits"], result["body_readable"], result["body_sampled"]) == (5, 5, 1, 3)
     assert summary["with_body"] == 1 and len(calls) == 3
-    assert "1/3" in health.format_report([result], summary)
 
 
 def test_text_only_sources_do_not_insert_candidates_without_a_lead(fresh_db, monkeypatch):
@@ -237,7 +241,7 @@ def test_cross_day_title_and_reviewed_filtered_export(fresh_db):
 
     with TemporaryDirectory() as directory:
         path = Path(directory) / "report.xlsx"
-        assert exporter.export_range(old, old, out_path=path, quiet=True) == path
+        assert exporter.export_range(old, old, out_path=path) == path
         workbook = load_workbook(path, read_only=True)
         try:
             rows = list(workbook.active.values)
@@ -245,8 +249,8 @@ def test_cross_day_title_and_reviewed_filtered_export(fresh_db):
             assert rows[2][3] == title
         finally:
             workbook.close()
-    assert exporter.export_range(text="无日期", quiet=True) is None
-    assert exporter.export_range(media="其他媒体", quiet=True) is None
+    assert exporter.export_range(text="无日期") is None
+    assert exporter.export_range(media="其他媒体") is None
     fresh_db.set_report_excluded(skip["id"], False)
     assert len(db.report_rows(old, old)) == 2
 

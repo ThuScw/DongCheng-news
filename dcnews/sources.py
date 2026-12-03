@@ -1373,7 +1373,7 @@ LIST_SOURCES = [
     Eastmoney(), MzyfzSource(), Ctnews(), GovCn(), Bjd(), Jj21(), Cqn(),
 ]
 # 电子报源：常态监听走 fetch()（今昨两天版面），
-# 历史补爬由 pipeline.run_backfill 按 search(date_from, date_to) 逐日回溯。
+# 历史补爬由 pipeline.backfill_report 按 search(date_from, date_to) 逐日回溯。
 EPAPER_SOURCES = [
     BjdEpaperSource("epaper_bjrb", "bjrbdzb.bjd.com.cn", "bjrb", "北京日报"),
     BjdEpaperSource("epaper_bjwb", "bjrbdzb.bjd.com.cn", "bjwb", "北京晚报"),
@@ -1445,19 +1445,6 @@ def run_all(date_from=None, date_to=None, should_stop=None):
     for src in ALL_SOURCES:
         if should_stop and should_stop():
             break
-        items, stats[src.key] = collect_source(src, date_from, date_to, should_stop)
-        out.extend(items)
-    return out, stats
-
-
-def run_all_list_only(date_from=None, date_to=None, should_stop=None):
-    """仅执行列表型数据源（补爬时的近端补齐）。"""
-    out, stats = [], {}
-    for src in LIST_SOURCES:
-        if should_stop and should_stop():
-            break
-        if isinstance(src, ChinanewsScroll):
-            continue  # 滚动源已在补爬流程单独处理
         items, stats[src.key] = collect_source(src, date_from, date_to, should_stop)
         out.extend(items)
     return out, stats

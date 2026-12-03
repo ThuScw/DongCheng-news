@@ -381,32 +381,6 @@ def get_state(key: str, default=None):
     return row["value"] if row else default
 
 
-# ---------------- 查询 ----------------
-def latest_news(n=10):
-    return get_conn().execute(
-        """
-        SELECT * FROM news
-        WHERE llm_decision IS NOT 0
-        ORDER BY COALESCE(NULLIF(pub_time,''), pub_date, fetched_at) DESC,
-                 id DESC
-        LIMIT ?
-        """,
-        (n,),
-    ).fetchall()
-
-
-def news_between(d_from: str, d_to: str):
-    """按发布日期闭区间查询（含无日期条目的替代口径见调用方）。"""
-    return get_conn().execute(
-        """
-        SELECT * FROM news
-        WHERE pub_date >= ? AND pub_date <= ? AND llm_decision IS NOT 0
-        ORDER BY pub_date ASC, media ASC, id ASC
-        """,
-        (d_from, d_to),
-    ).fetchall()
-
-
 def update_enrichment(url: str, summary: str, units: list, category: str,
                       pub_date: str = "", pub_time: str = ""):
     """文章详情富化后回写。"""
@@ -424,11 +398,6 @@ def update_enrichment(url: str, summary: str, units: list, category: str,
          pub_date or "", pub_time or "", url_key(url)),
     )
     conn.commit()
-
-
-# ---------------- 别名与富化查询 ----------------
-get_latest = latest_news          # reporter 使用
-query_between = news_between      # exporter 使用
 
 
 def get_need_enrich(limit=40, max_attempts=None):
@@ -458,19 +427,6 @@ def bump_enrich_attempt(url: str):
         "UPDATE news SET enrich_attempts = COALESCE(enrich_attempts, 0) + 1 "
         "WHERE url_hash=?", (url_key(url),))
     conn.commit()
-
-
-def query_by_date_range(d_from, d_to):
-    """exporter 兼容名：按发布日期闭区间查询。"""
-    return news_between(d_from, d_to)
-
-
-def query_no_date():
-    """无发布日期的条目（导出时用抓取日期兜底）。"""
-    return get_conn().execute(
-        "SELECT * FROM news WHERE (pub_date='' OR pub_date IS NULL) AND llm_decision IS NOT 0 "
-        "ORDER BY id DESC"
-    ).fetchall()
 
 
 # ---------------- GUI 查询辅助 ----------------

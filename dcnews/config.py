@@ -3,8 +3,7 @@
 
 数据存储目录解析优先级：
   1. 环境变量 DCNEW_HOME（绝对路径，最高优先级）
-  2. 源码目录运行（pip install -e 或项目目录内）：使用项目根目录，
-     与 dcnew/dcnews.py 同级
+  2. 源码目录运行（pip install -e 或项目目录内）：使用 pyproject.toml 所在的项目根目录
   3. 安装版（PyInstaller 冻结）：Windows 优先 D:\\dcnew（可写时沿用旧数据），
      否则使用 %LOCALAPPDATA%\\DongChengNews
   4. pip 安装运行 + Windows 存在 D 盘：使用 D:\\dcnew（自动创建）
@@ -39,12 +38,12 @@ def _resolve_home():
         return os.path.abspath(env)
     pkg_dir = os.path.dirname(os.path.abspath(__file__))       # dcnews/ 包
     parent = os.path.dirname(pkg_dir)                           # 上层
-    # 2) 源码目录运行：项目根有入口文件（dcnews.py / dcnew 启动器）
-    if os.path.exists(os.path.join(parent, "dcnews.py")) or \
-            os.path.exists(os.path.join(parent, "dcnew")):
+    frozen = getattr(sys, "frozen", False)
+    # 2) 源码目录运行：沿用项目根目录的数据
+    if not frozen and os.path.isfile(os.path.join(parent, "pyproject.toml")):
         return parent
     # 3) 安装版：沿用 D:\dcnew 的旧数据；不可写时落到用户本地目录
-    if getattr(sys, "frozen", False):
+    if frozen:
         if os.name == "nt":
             if os.path.isdir("D:\\") and _usable_dir("D:\\dcnew"):
                 return "D:\\dcnew"
@@ -84,10 +83,9 @@ def _migrate_legacy_db():
 _migrate_legacy_db()
 
 DB_PATH = os.path.join(DATA_DIR, "news.db")
-PID_PATH = os.path.join(DATA_DIR, "dcnews.pid")
 LOG_PATH = os.path.join(LOG_DIR, "dcnews.log")
 
-# 轮询间隔（分钟），可通过 start --interval 覆盖
+# 默认轮询间隔（分钟），可在桌面应用的设置中调整
 DEFAULT_INTERVAL_MIN = 20
 # 单个 HTTP 请求超时（秒）
 HTTP_TIMEOUT = 25

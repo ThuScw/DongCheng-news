@@ -13,16 +13,6 @@ class _FakeSearch:
         return []
 
 
-class _FakeList:
-    def __init__(self, key, calls):
-        self.key = key
-        self._calls = calls
-
-    def fetch(self, *args, **kwargs):
-        self._calls.append(self.key)
-        return []
-
-
 def test_run_all_stops_before_first_source(monkeypatch):
     calls = []
     monkeypatch.setattr(
@@ -49,7 +39,7 @@ def test_run_all_stops_between_sources(monkeypatch):
     assert out == []
 
 
-def test_run_all_without_callback_keeps_cli_behavior(monkeypatch):
+def test_run_all_without_callback_collects_every_source(monkeypatch):
     calls = []
     monkeypatch.setattr(
         sources, "ALL_SOURCES",
@@ -58,15 +48,6 @@ def test_run_all_without_callback_keeps_cli_behavior(monkeypatch):
     assert calls == ["a", "b"]
     assert stats == {key: {"count": 0, "error": "", "partial": False}
                      for key in ("a", "b")}
-
-
-def test_run_all_list_only_stop(monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        sources, "LIST_SOURCES", [_FakeList("l", calls)])
-    out, stats = sources.run_all_list_only(should_stop=lambda: True)
-    assert calls == []
-    assert out == [] and stats == {}
 
 
 def test_enrich_pending_stops_immediately(monkeypatch):

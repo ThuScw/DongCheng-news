@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QScrollArea, QSizePolicy,
                                QSpinBox, QVBoxLayout, QWidget)
 
-from ... import __version__, config, llm_config, sources
+from ... import config, llm_config, sources
 from .. import GUI_VERSION
 from ..app import open_path
 from ..widgets import Card, InfoRow, PageHeader, SectionTitle
@@ -165,8 +165,7 @@ class SettingsPage(QWidget):
     def _build_about_card(self):
         card = Card()
         card.body.addWidget(SectionTitle("关于"))
-        card.body.addWidget(InfoRow("界面版本", GUI_VERSION))
-        card.body.addWidget(InfoRow("命令行版本", __version__))
+        card.body.addWidget(InfoRow("应用版本", GUI_VERSION))
         card.body.addWidget(InfoRow(
             "数据来源",
             f"{len(sources.ALL_SOURCES)} 个注册源，覆盖检索、列表与电子报"))

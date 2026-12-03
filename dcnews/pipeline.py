@@ -199,11 +199,6 @@ def run_cycle(should_stop=None):
             "cancelled": cancelled, "heartbeat": stamp if complete and not cancelled else ""}
 
 
-def run_backfill(date_from: str, date_to: str = None, should_stop=None):
-    """CLI 兼容入口，返回新增条数。"""
-    return backfill_report(date_from, date_to, should_stop)["new"]
-
-
 def resume_backfill(date_from, should_stop=None):
     pending = db.get_state("pending_backfill")
     date_from = min(pending, date_from) if pending else date_from
@@ -296,18 +291,3 @@ def detect_interrupt(interval_min=None):
         return True, (f"检测到运行中断：上次心跳 {last:%Y-%m-%d %H:%M:%S}，"
                       f"距现在 {hours:.1f} 小时。"), d
     return False, f"心跳正常（上次 {last:%Y-%m-%d %H:%M:%S}）。", None
-
-
-def run_window(days: int = 7) -> int:
-    """按最近 N 天窗口拉取数据（download 命令使用）。
-
-    等价于以 today-(days-1) 为起点的定向补爬：
-    搜索型源按日期过滤 + 列表源全量甄别 + 入库去重 + 详情富化。
-    返回本轮新入库条数。
-    """
-    d_to = datetime.now().strftime("%Y-%m-%d")
-    d_from = (datetime.now() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
-    log.info("WINDOW fetch days=%d date_from=%s date_to=%s",
-             days, d_from, d_to)
-    added = run_backfill(d_from, d_to)
-    return added

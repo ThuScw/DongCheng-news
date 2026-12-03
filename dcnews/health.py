@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""dcnew doctor 源健康检查模块。
+"""数据源健康检查模块。
 
 对全部数据源做一次并发探测（不写库），返回每源状态，
 用于运维自查：哪些源存活、哪些无产出、哪些异常。
@@ -102,46 +102,7 @@ def check_all(window_days=3, workers=16, should_stop=None):
         "without_body": sampled - with_body,
         "window": f"{date_from} ~ {date_to}",
     }
-    log.info("DOCTOR window=%s alive=%d degraded=%d failed=%d with_hits=%d",
+    log.info("SOURCE_HEALTH window=%s alive=%d degraded=%d failed=%d with_hits=%d",
              summary["window"], summary["alive"],
              summary["degraded"], summary["failed"], summary["with_hits"])
     return results, summary
-
-
-def format_report(results, summary):
-    """渲染终端报告（含返回码语义说明）。"""
-    lines = []
-    lines.append(f"源健康检查 · 窗口 {summary['window']}"
-                 f"（探测 {summary['total']} 源，不写库）")
-    lines.append(f"{'源':<22} {'类型':<7} {'候选数':>6} {'命中数':>6}"
-                 f" {'正文可读/抽样':>8} {'耗时s':>6}  状态")
-    lines.append("-" * 84)
-    for r in results:
-        if r.get("partial"):
-            mark = f"△ 部分请求失败：{r['error'][:40]}"
-        elif r["error"]:
-            mark = f"× {r['error'][:40]}"
-        elif r["count"] == 0:
-            mark = "△ 可达但本窗口无候选"
-        elif r.get("body_sampled") and not r.get("body_readable"):
-            mark = "△ 抽样无可读正文"
-        elif r.get("body_readable", 0) < r.get("body_sampled", 0):
-            mark = "△ 部分正文可读"
-        elif r.get("hits", 0) == 0:
-            mark = "△ 可达，但关键词零命中"
-        else:
-            mark = "√"
-        body = f"{r.get('body_readable', 0)}/{r['body_sampled']}" if r.get("body_sampled") else "—"
-        if r.get("body_error"):
-            mark += f" · {r['body_error'][:80]}"
-        lines.append(f"{r['key']:<22} {r['kind']:<7} "
-                     f"{max(r['count'], 0):>6} {r.get('hits', 0):>6}"
-                     f" {body:>8} {r['seconds']:>6.1f}  {mark}")
-    lines.append("-" * 84)
-    lines.append(f"入口有响应 {summary['alive']} / {summary['total']}"
-                 f"（有命中 {summary['with_hits']}，无候选 {summary['degraded']}，"
-                 f"部分失败 {summary['partial']}，失败 {summary['failed']}）")
-    lines.append(f"正文实测 {summary['with_body']} / {summary['body_sampled']} 个抽样源可读"
-                 f"（{summary['without_body']} 个抽样源无可读正文）")
-    lines.append("每源最多抽样 3 篇，优先抽查关键词命中稿件。")
-    return "\n".join(lines)

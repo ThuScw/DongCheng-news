@@ -98,7 +98,7 @@ class SourcesPage(QWidget):
         lay.addWidget(card, 1)
 
     def _connect(self):
-        self._run_btn.clicked.connect(self.run_doctor)
+        self._run_btn.clicked.connect(self.run_health_check)
         self.ctx.jobs.busy_changed.connect(lambda _b: self._sync_buttons())
 
     # ---------------- 数据 ----------------
@@ -145,26 +145,26 @@ class SourcesPage(QWidget):
 
     # ---------------- 体检 ----------------
 
-    def run_doctor(self):
+    def run_health_check(self):
         if self.ctx.jobs.is_busy():
             QMessageBox.information(
                 self, "请稍候", "已有后台任务正在进行，请稍后再运行体检。")
             return
         window = int(self._window_combo.currentData() or 3)
         self._running = True
-        self.ctx.jobs.submit(self._doctor_job, window, self.ctx.stop_jobs.is_set,
-                             on_done=self._on_doctor_done,
-                             on_error=self._on_doctor_error)
+        self.ctx.jobs.submit(self._health_check_job, window, self.ctx.stop_jobs.is_set,
+                             on_done=self._on_health_check_done,
+                             on_error=self._on_health_check_error)
         self._progress.setVisible(True)
         self._status.setText(f"正在体检近 {window} 天的数据源…")
         self._sync_buttons()
 
     @staticmethod
-    def _doctor_job(window_days, should_stop=None):
+    def _health_check_job(window_days, should_stop=None):
         from ... import health
         return health.check_all(window_days=window_days, should_stop=should_stop)
 
-    def _on_doctor_done(self, result):
+    def _on_health_check_done(self, result):
         self._running = False
         results, summary = result
         self.ctx.health_results = results
@@ -173,7 +173,7 @@ class SourcesPage(QWidget):
         self.reload()
         logger.info("界面体检完成：%s", summary)
 
-    def _on_doctor_error(self, error):
+    def _on_health_check_error(self, error):
         self._running = False
         self._progress.setVisible(False)
         self._status.setText("体检失败，详见运行日志")

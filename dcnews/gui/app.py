@@ -142,4 +142,4 @@ def export_report(ctx, parent, filters):
             QMessageBox.warning(parent, "导出失败", error.strip().splitlines()[-1])
 
     ctx.jobs.submit(exporter.export_range, **filters, out_path=path,
-                    quiet=True, on_done=done, on_error=failed)
+                    on_done=done, on_error=failed)

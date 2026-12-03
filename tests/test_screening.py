@@ -188,7 +188,7 @@ def test_upgrade_reviews_old_rows_and_hides_rejected_rows(api, fresh_db, monkeyp
     assert kept["excluded_from_report"] == 1
     assert fresh_db.count_news() == fresh_db.dashboard_stats()["total"] == 1
     assert fresh_db.daily_counts()[0]["count"] == 1
-    assert all(row["url"] != rejected["url"] for row in fresh_db.latest_news())
+    assert all(row["url"] != rejected["url"] for row in fresh_db.search_news())
     assert fresh_db.report_rows(old["pub_date"], old["pub_date"]) == []
     assert fresh_db.exists_news(rejected["url"])
     assert conn.execute("SELECT llm_decision FROM news WHERE url=?",

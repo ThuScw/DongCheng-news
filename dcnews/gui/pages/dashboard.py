@@ -28,7 +28,6 @@ class DashboardPage(QWidget):
         self.setObjectName("PageBody")
         self.ctx = ctx
         self._next_at = None
-        self._pending_start = None
         self._starting = False
         self._state_text = "未运行"
         self._backfill_report = None
@@ -279,45 +278,30 @@ class DashboardPage(QWidget):
         if self.ctx.jobs.is_busy():
             QMessageBox.information(self, "请稍候", "已有后台任务正在进行。")
             return False
-        self._pending_start = backfill_from
+        from ... import pipeline
+
         self._starting = True
         self._sync_buttons()
-        self.ctx.jobs.submit(self._probe_cli_daemon, self.ctx.interval_min(),
-                             on_done=self._on_daemon_probed,
-                             on_error=self._on_daemon_probe_failed)
+        self.ctx.jobs.submit(
+            pipeline.detect_interrupt, self.ctx.interval_min(),
+            on_done=lambda result: self._on_interrupt_checked(result, backfill_from),
+            on_error=self._on_interrupt_check_failed)
         return True
 
-    @staticmethod
-    def _probe_cli_daemon(interval):
-        from ... import daemon, pipeline
-        pid = daemon.read_pid()
-        alive = bool(pid and daemon.pid_alive(pid))
-        restart = None if alive else pipeline.detect_interrupt(interval)
-        return {"pid": pid, "alive": alive, "restart": restart}
-
-    def _on_daemon_probed(self, result):
-        backfill_from = self._pending_start
-        self._pending_start = None
+    def _on_interrupt_checked(self, result, backfill_from):
         self._starting = False
         self._sync_buttons()
         if self.ctx.stop_jobs.is_set():
             return
-        if result.get("alive"):
-            pid = result.get("pid")
-            QMessageBox.warning(
-                self, "检测到命令行监听",
-                f"命令行监听正在运行（PID {pid}）。请先在命令行运行 dcnew stop。")
-            return
-        restart = result.get("restart")
-        if restart and restart[0]:
-            backfill_from = min(backfill_from, restart[2]) if backfill_from else restart[2]
+        interrupted, _, resume_from = result
+        if interrupted:
+            backfill_from = min(backfill_from, resume_from) if backfill_from else resume_from
         self._do_start(backfill_from)
 
-    def _on_daemon_probe_failed(self, error):
-        self._pending_start = None
+    def _on_interrupt_check_failed(self, error):
         self._starting = False
         self._sync_buttons()
-        logger.error("检查守护进程失败：%s", error)
+        logger.error("检查上次监听状态失败：%s", error)
         self._note.setText("无法读取上次监听状态，请查看运行日志。")
 
     def _do_start(self, backfill_from):
@@ -521,7 +505,7 @@ class DashboardPage(QWidget):
             self._start_btn.setText("停止监听")
             self._start_btn.setEnabled(not stopping)
         elif self._starting:
-            self._start_btn.setText("检查环境…")
+            self._start_btn.setText("检查监听状态…")
             self._start_btn.setEnabled(False)
         else:
             self._start_btn.setText("启动监听")
