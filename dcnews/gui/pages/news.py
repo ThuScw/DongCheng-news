@@ -155,7 +155,7 @@ class NewsPage(QWidget):
         hh.setSectionResizeMode(3, QHeaderView.Fixed)
         hh.setSectionResizeMode(4, QHeaderView.Fixed)
         hh.setSectionResizeMode(5, QHeaderView.Fixed)
-        table.setColumnWidth(0, 96)
+        table.setColumnWidth(0, 110)
         table.setColumnWidth(1, 94)
         table.setColumnWidth(3, 70)
         table.setColumnWidth(4, 70)
