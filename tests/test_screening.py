@@ -70,6 +70,24 @@ def test_invalid_response_is_not_a_decision(api):
     assert api.call_count == screening.ATTEMPTS
 
 
+def test_verified_video_is_screened_only_by_title(api, fresh_db, monkeypatch):
+    title = "东城区退役军人局开展主题党日活动"
+    item = sources._mk("https://item.btime.com/248e9r73mljlgn9q9l8immm4c8p", title,
+                       "北京时间", date.today().isoformat(), source_key="btime")
+    fetch = Mock(return_value={"first_paragraph": "", "verified_clip": True, "publisher": "都市阳光"})
+    monkeypatch.setattr(pipeline, "_check_body", fetch)
+    gate = screening.NewsScreening.configured()
+    api.return_value = _response("1")
+
+    new, *_ = pipeline._store_items([item], screening=gate)
+    assert new == fetch.call_count == api.call_count == 1
+    [record] = fresh_db.search_news()
+    assert record["llm_decision"] == 1 and record["llm_title_only"] == 1
+    assert json.loads(api.call_args.kwargs["json"]["messages"][1]["content"]) == {
+        "标题": title, "首段正文": "",
+    }
+
+
 def test_chinanews_lead_skips_caption_and_explicit_paragraph_break(monkeypatch):
     page = Selector(content="""
         <div class="substation">安徽 | 北京 | 重庆</div>

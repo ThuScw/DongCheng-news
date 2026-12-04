@@ -1,6 +1,6 @@
 ; 东城区新闻监测 · 桌面版安装脚本（Inno Setup 6）
 #define MyAppName "东城区新闻监测"
-#define MyAppVersion "1.1"
+#define MyAppVersion "1.4"
 #define MyAppPublisher "DongChengNews"
 #define MyAppExeName "DongChengNews.exe"
 

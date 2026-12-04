@@ -84,8 +84,10 @@ def test_enrich_pending_respects_limit(monkeypatch):
 
 def test_source_catalog_integrity():
     catalog = sources.source_catalog()
-    assert len(catalog) == len(sources.ALL_SOURCES) == 60
+    assert len(catalog) == len(sources.ALL_SOURCES) == 65
     keys = [row["key"] for row in catalog]
     assert len(keys) == len(set(keys))
+    assert {"bjd_app", "btime", "beijing_union", "beijing_study", "beijing_youth_app", "epaper_ldwb"}.issubset(keys)
+    assert "bjdc_gov" not in keys
     assert {row["kind"] for row in catalog} == {"search", "list", "epaper"}
     assert all(row["key"] and row["media"] for row in catalog)

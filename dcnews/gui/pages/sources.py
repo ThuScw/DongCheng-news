@@ -43,7 +43,7 @@ class SourcesPage(QWidget):
         self._stats = StatsStrip([
             ("total", "登记来源", None),
             ("readable", "正文可读", "green"),
-            ("unreadable", "正文未读", "gold"),
+            ("unreadable", "样稿未核验", "gold"),
             ("failed", "入口失败", "danger"),
         ])
         lay.addWidget(self._stats)
@@ -134,9 +134,10 @@ class SourcesPage(QWidget):
         self._stats.set_value(
             "total", summary.get("total", len(self._catalog)),
             summary.get("window", ""))
+        only_video = summary.get("only_video", 0)
         self._stats.set_value(
-            "readable", summary["with_body"], f"共抽样 {summary['body_sampled']} 个来源")
-        self._stats.set_value("unreadable", summary["without_body"], "抽样原文均未读到首段")
+            "readable", summary["with_body"], f"共抽样 {summary['body_sampled']} 源，另有 {only_video} 源核验到视频")
+        self._stats.set_value("unreadable", summary["without_body"] - only_video, "正文或视频发布页均未核验")
         self._stats.set_value("failed", summary.get("failed", 0),
                               f"另有 {summary.get('partial', 0)} 源部分失败")
         self._status.setText(

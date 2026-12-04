@@ -8,10 +8,11 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-from . import config
+from . import config, keywords, publication
 from .dates import parse_date_from_url
 
 _local = threading.local()
+_VISIBLE_NEWS = "llm_decision IS NOT 0 AND source_excluded=0"
 
 
 def get_conn() -> sqlite3.Connection:
@@ -44,6 +45,12 @@ def init_db():
             match_level INTEGER,
             units       TEXT,
             category    TEXT,
+            publisher   TEXT NOT NULL DEFAULT '',
+            original_url TEXT NOT NULL DEFAULT '',
+            edition     TEXT NOT NULL DEFAULT '',
+            edition_key TEXT NOT NULL DEFAULT '',
+            position    TEXT NOT NULL DEFAULT '',
+            source_excluded INTEGER NOT NULL DEFAULT 0,
             fetched_at  TEXT,
             title_hash  TEXT,
             enrich_attempts INTEGER DEFAULT 0,
@@ -92,6 +99,7 @@ def init_db():
                          "CHECK (llm_decision IN (0, 1))")
         if "llm_title_only" not in cols:
             conn.execute("ALTER TABLE news ADD COLUMN llm_title_only INTEGER NOT NULL DEFAULT 0")
+        _migrate_publication_fields(conn, cols)
         queue_cols = {row[1] for row in conn.execute("PRAGMA table_info(news_screening)")}
         if "news_id" not in queue_cols:
             conn.execute("ALTER TABLE news_screening ADD COLUMN news_id INTEGER")
@@ -108,6 +116,35 @@ def init_db():
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_title_hash ON news(title_hash)")
         _repair_missing_dates(conn)
+
+
+def _migrate_publication_fields(conn, columns):
+    fields = {
+        "publisher": "TEXT NOT NULL DEFAULT ''",
+        "original_url": "TEXT NOT NULL DEFAULT ''",
+        "edition": "TEXT NOT NULL DEFAULT ''",
+        "edition_key": "TEXT NOT NULL DEFAULT ''",
+        "position": "TEXT NOT NULL DEFAULT ''",
+        "source_excluded": "INTEGER NOT NULL DEFAULT 0",
+    }
+    for column, definition in fields.items():
+        if column not in columns:
+            conn.execute(f"ALTER TABLE news ADD COLUMN {column} {definition}")
+    if fields.keys() <= columns:
+        return
+    rows = conn.execute(
+        "SELECT id,url,original_url,title,source_key,media,publisher,summary,edition,category FROM news")
+    for row in rows.fetchall():
+        item = dict(row)
+        page = publication.edition(item)
+        category = row["category"]
+        if category in {"综合", "文商旅", "民生", "生态环保", "志愿服务"}:
+            category = keywords.match_category(row["title"], row["summary"])
+        conn.execute(
+            "UPDATE news SET edition=?, edition_key=?, source_excluded=?, category=? WHERE id=?",
+            (page, publication.edition_key(page), publication.excluded_publisher(item),
+             category, row["id"]),
+        )
 
 
 def _repair_missing_dates(conn):
@@ -128,9 +165,23 @@ def _repair_missing_dates(conn):
 
 
 def url_key(url: str) -> str:
-    """URL 去重键：去掉 query/fragment 的规整化哈希。"""
-    u = re.sub(r"[?#].*$", "", (url or "").strip())
+    """保留学习强国文章 ID；一般链接忽略查询参数和片段。"""
+    identifier = publication.study_article_id(url)
+    if identifier:
+        u = f"https://article.xuexi.cn/html/{identifier}.html"
+    elif identifier := publication.youth_article_id(url):
+        u = publication.youth_article_url(identifier)
+    else:
+        u = re.sub(r"[?#].*$", "", (url or "").strip())
     return hashlib.md5(u.encode("utf-8")).hexdigest()
+
+
+def article_key(item):
+    url = item.get("url", "")
+    base = url_key(url)
+    # 北京工会分享链接逐篇分配 ID，同一个链接可能先于版次被发现。
+    page = "" if publication.is_union_news_url(url) else publication.edition_key(publication.edition(item))
+    return f"{base}:{page}" if page else base
 
 
 def normalize_title(title: str) -> str:
@@ -154,19 +205,30 @@ def insert_news(item: dict, *, commit=True, screened=False, title_only=False) ->
     item 字段：url/title/media/source_key/pub_date/pub_time/summary/
                keyword/match_level/units(list)/category
     """
+    if publication.excluded_publisher(item):
+        return False
     conn = get_conn()
-    h = url_key(item.get("url", ""))
+    base = url_key(item.get("url", ""))
     h2 = title_key(item.get("title", ""), item.get("media", ""))
     pub_date = item.get("pub_date") or ""
+    page = publication.edition(item)
+    page_key = publication.edition_key(page)
+    h = article_key(item)
+    publisher = item.get("publisher") or ""
+    original_url = item.get("original_url") or ""
     cur = conn.execute(
-        """
+        f"""
         INSERT OR IGNORE INTO news
         (url_hash, url, title, media, source_key, pub_date, pub_time,
          summary, keyword, match_level, units, category, fetched_at,
-         title_hash, llm_decision, llm_title_only)
-        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
-        WHERE (? = '' OR NOT EXISTS (
-            SELECT 1 FROM news WHERE title_hash=? AND pub_date=? AND llm_decision IS NOT 0
+         title_hash, llm_decision, llm_title_only,
+         publisher, original_url, edition, edition_key, position)
+        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+        WHERE NOT EXISTS (
+            SELECT 1 FROM news WHERE url_hash=? AND edition_key=?
+        ) AND (? = '' OR NOT EXISTS (
+            SELECT 1 FROM news WHERE title_hash=? AND pub_date=? AND edition_key=?
+            AND (publisher=? OR publisher='' OR ?='') AND {_VISIBLE_NEWS}
         )) AND NOT EXISTS (
             SELECT 1 FROM news_screening WHERE url_hash=?
         )
@@ -180,7 +242,9 @@ def insert_news(item: dict, *, commit=True, screened=False, title_only=False) ->
             "、".join(item.get("units", []) or []),
             item.get("category", ""),
             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            h2, 1 if screened else None, int(screened and title_only), pub_date, h2, pub_date, h,
+            h2, 1 if screened else None, int(screened and title_only), publisher,
+            original_url, page, page_key, item.get("position") or "",
+            base, page_key, pub_date, h2, pub_date, page_key, publisher, publisher, h,
         ),
     )
     if commit:
@@ -188,21 +252,27 @@ def insert_news(item: dict, *, commit=True, screened=False, title_only=False) ->
     return cur.rowcount > 0
 
 
-def exists_news(url: str) -> bool:
+def exists_news(url: str, edition="") -> bool:
     conn = get_conn()
+    key = article_key({"url": url, "edition": edition})
     row = conn.execute(
-        "SELECT 1 FROM news WHERE url_hash=?", (url_key(url),)
+        "SELECT 1 FROM news WHERE url_hash=? OR (url_hash=? AND edition_key=?)",
+        (key, url_key(url), publication.edition_key(edition)),
     ).fetchone()
     return row is not None
 
 
 def is_duplicate_news(item):
-    """检查确认入库的 URL 或同媒体、同题、同日稿件。"""
+    """检查 URL 或同媒体、同题、同日、同版次的稿件。"""
+    publisher = item.get("publisher") or ""
     return get_conn().execute(
-        "SELECT 1 FROM news WHERE url_hash=? OR "
-        "(title_hash=? AND pub_date=? AND llm_decision IS NOT 0) LIMIT 1",
-        (url_key(item["url"]), title_key(item["title"], item.get("media")),
-         item.get("pub_date") or None),
+        "SELECT 1 FROM news WHERE url_hash=? OR (url_hash=? AND edition_key=?) OR "
+        f"(title_hash=? AND pub_date=? AND edition_key=? "
+        f"AND (publisher=? OR publisher='' OR ?='') AND {_VISIBLE_NEWS}) LIMIT 1",
+        (article_key(item), url_key(item["url"]), publication.edition_key(publication.edition(item)),
+         title_key(item["title"], item.get("media")),
+         item.get("pub_date") or None, publication.edition_key(publication.edition(item)),
+         publisher, publisher),
     ).fetchone() is not None
 
 
@@ -221,7 +291,7 @@ def enqueue_historical_screening():
             """
             INSERT INTO news_screening(url_hash,source_key,candidate,news_id)
             SELECT url_hash, COALESCE(source_key,''), '{}', id
-            FROM news WHERE llm_decision IS NULL
+            FROM news WHERE llm_decision IS NULL AND source_excluded=0
             ON CONFLICT(url_hash) DO UPDATE SET
                 news_id=excluded.news_id, candidate='{}', retry_at=0, leased=0
             WHERE news_screening.news_id IS NULL AND news_screening.candidate IS NOT NULL
@@ -295,7 +365,8 @@ def resolve_screening(key, lease, *, rejected=False, article=None):
 
 def historical_screening_article(news_id):
     return get_conn().execute(
-        "SELECT url, title, summary, media, pub_date FROM news WHERE id=? AND llm_decision IS NULL",
+        "SELECT url, title, summary, edition, media, publisher, pub_date, source_key "
+        "FROM news WHERE id=? AND llm_decision IS NULL AND source_excluded=0",
         (news_id,),
     ).fetchone()
 
@@ -310,7 +381,7 @@ def publisher_article_links(title, media_names, pub_date):
 
 def count_unscreened_news():
     return get_conn().execute(
-        "SELECT COUNT(*) FROM news WHERE llm_decision IS NULL").fetchone()[0]
+        "SELECT COUNT(*) FROM news WHERE llm_decision IS NULL AND source_excluded=0").fetchone()[0]
 
 
 def resolve_historical_screening(key, lease, news_id, decision, *, title_only=False):
@@ -327,13 +398,14 @@ def resolve_historical_screening(key, lease, news_id, decision, *, title_only=Fa
         return bool(updated.rowcount)
 
 
-def should_check_body(url: str) -> bool:
-    key = url_key(url)
+def should_check_body(url: str, edition="") -> bool:
+    base = url_key(url)
+    key = article_key({"url": url, "edition": edition})
     return get_conn().execute(
-        "SELECT 1 FROM news WHERE url_hash=? UNION ALL "
+        "SELECT 1 FROM news WHERE url_hash=? OR (url_hash=? AND edition_key=?) UNION ALL "
         "SELECT 1 FROM body_checks WHERE url_hash=? AND retry_after>? UNION ALL "
         "SELECT 1 FROM news_screening WHERE url_hash=? LIMIT 1",
-        (key, key, datetime.now().isoformat(), key),
+        (key, base, publication.edition_key(edition), base, datetime.now().isoformat(), key),
     ).fetchone() is None
 
 
@@ -360,7 +432,7 @@ def set_report_excluded(news_id, excluded):
 
 def count_news() -> int:
     return get_conn().execute(
-        "SELECT COUNT(*) c FROM news WHERE llm_decision IS NOT 0").fetchone()["c"]
+        f"SELECT COUNT(*) c FROM news WHERE {_VISIBLE_NEWS}").fetchone()["c"]
 
 
 # ---------------- 运行状态 ----------------
@@ -382,20 +454,40 @@ def get_state(key: str, default=None):
 
 
 def update_enrichment(url: str, summary: str, units: list, category: str,
-                      pub_date: str = "", pub_time: str = ""):
+                      pub_date: str = "", pub_time: str = "", *,
+                      publisher="", original_url="", edition="", position="", media="",
+                      source_excluded=False):
     """文章详情富化后回写。"""
     conn = get_conn()
+    base = url_key(url)
+    page_key = publication.edition_key(edition)
+    key = article_key({"url": url, "edition": edition})
+    article_args = (key, base, page_key)
+    new_title_hash = ""
+    if media:
+        row = conn.execute(
+            "SELECT title FROM news WHERE url_hash=? OR (url_hash=? AND edition_key=?)",
+            article_args).fetchone()
+        if row:
+            new_title_hash = title_key(row["title"], media)
     conn.execute(
         """
         UPDATE news SET summary=COALESCE(NULLIF(?,''),summary),
                         units=COALESCE(NULLIF(?,''),units),
                         category=COALESCE(NULLIF(?,''),category),
                         pub_date=COALESCE(NULLIF(?,''),pub_date),
-                        pub_time=COALESCE(NULLIF(?,''),pub_time)
-        WHERE url_hash=?
+                        pub_time=COALESCE(NULLIF(?,''),pub_time),
+                        publisher=COALESCE(NULLIF(?,''),publisher),
+                        original_url=COALESCE(NULLIF(?,''),original_url),
+                        position=COALESCE(NULLIF(?,''),position),
+                        media=COALESCE(NULLIF(?,''),media),
+                        title_hash=COALESCE(NULLIF(?,''),title_hash),
+                        source_excluded=MAX(source_excluded,?)
+        WHERE url_hash=? OR (url_hash=? AND edition_key=?)
         """,
         (summary or "", "、".join(units or []) or "", category or "",
-         pub_date or "", pub_time or "", url_key(url)),
+         pub_date or "", pub_time or "", publisher or "", original_url or "",
+         position or "", media or "", new_title_hash, int(source_excluded), *article_args),
     )
     conn.commit()
 
@@ -407,10 +499,13 @@ def get_need_enrich(limit=40, max_attempts=None):
     """
     max_attempts = max_attempts or config.ENRICH_MAX_ATTEMPTS
     return get_conn().execute(
-        """
-        SELECT url, title, summary, pub_date, pub_time FROM news
-        WHERE (summary='' OR summary IS NULL OR pub_date='' OR pub_date IS NULL)
-          AND llm_decision IS NOT 0
+        f"""
+        SELECT url, title, summary, edition, media, pub_date, pub_time, source_key FROM news
+        WHERE (summary='' OR summary IS NULL OR pub_date='' OR pub_date IS NULL
+               OR (edition<>'' AND COALESCE(units,'')='')
+               OR (publisher='' AND (source_key='bjd_app' OR url LIKE '%://peking.bjd.com.cn/%'
+                   OR url LIKE '%://xinwen.bjd.com.cn/%')))
+          AND {_VISIBLE_NEWS}
           AND url IS NOT NULL AND url != ''
           AND COALESCE(enrich_attempts, 0) < ?
         ORDER BY id DESC
@@ -420,12 +515,13 @@ def get_need_enrich(limit=40, max_attempts=None):
     ).fetchall()
 
 
-def bump_enrich_attempt(url: str):
+def bump_enrich_attempt(url: str, *, edition=""):
     """记录一次富化尝试（成功或失败均计数）。"""
     conn = get_conn()
     conn.execute(
         "UPDATE news SET enrich_attempts = COALESCE(enrich_attempts, 0) + 1 "
-        "WHERE url_hash=?", (url_key(url),))
+        "WHERE url_hash=? OR (url_hash=? AND edition_key=?)",
+        (article_key({"url": url, "edition": edition}), url_key(url), publication.edition_key(edition)))
     conn.commit()
 
 
@@ -437,12 +533,12 @@ _ORDER_EXPR = "COALESCE(NULLIF(pub_time,''), NULLIF(pub_date,''), fetched_at) DE
 def _news_where(text="", *, date_from=None, date_to=None, media=None,
                 level=None, report_only=False) -> tuple:
     """构造筛选条件；片段全部来自固定字符串，值走参数绑定。"""
-    clauses, params = ["llm_decision IS NOT 0"], []
+    clauses, params = [_VISIBLE_NEWS], []
     if text:
         like = f"%{text.strip()}%"
         clauses.append("(title LIKE ? OR summary LIKE ? OR units LIKE ? "
-                       "OR media LIKE ?)")
-        params.extend([like, like, like, like])
+                       "OR media LIKE ? OR publisher LIKE ?)")
+        params.extend([like, like, like, like, like])
     if report_only:
         clauses.append("excluded_from_report = 0")
         clauses.append("NULLIF(pub_date, '') IS NOT NULL")
@@ -467,7 +563,8 @@ def report_rows(date_from, date_to, *, text="", media=None, level=None):
         text, date_from=date_from, date_to=date_to, media=media,
         level=level, report_only=True)
     return [dict(row) for row in get_conn().execute(
-        f"SELECT * FROM news{where} ORDER BY pub_date, media, title, id", params)]
+        f"SELECT * FROM news{where} ORDER BY pub_date, media, CAST(edition_key AS INTEGER), title, id",
+        params)]
 
 
 def search_news(text="", *, date_from=None, date_to=None, media=None,
@@ -500,7 +597,7 @@ def daily_counts(days=7) -> list:
         f"""
         SELECT pub_date AS day, COUNT(*) AS c
         FROM news
-        WHERE pub_date BETWEEN ? AND ? AND llm_decision IS NOT 0
+        WHERE pub_date BETWEEN ? AND ? AND {_VISIBLE_NEWS}
         GROUP BY day
         ORDER BY day ASC
         """,
@@ -524,7 +621,7 @@ def dashboard_stats() -> dict:
           SUM(CASE WHEN pub_date BETWEEN ? AND ? THEN 1 ELSE 0 END) AS week,
           COUNT(DISTINCT NULLIF(media,'')) AS media_count
         FROM news
-        WHERE llm_decision IS NOT 0
+        WHERE {_VISIBLE_NEWS}
         """,
         (d_today, d_week, d_today),
     ).fetchone()
@@ -539,7 +636,7 @@ def dashboard_stats() -> dict:
 def distinct_media() -> list:
     rows = get_conn().execute(
         "SELECT DISTINCT media FROM news "
-        "WHERE media IS NOT NULL AND media != '' AND llm_decision IS NOT 0 ORDER BY media"
+        f"WHERE media IS NOT NULL AND media != '' AND {_VISIBLE_NEWS} ORDER BY media"
     ).fetchall()
     return [r["media"] for r in rows]
 

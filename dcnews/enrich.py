@@ -16,8 +16,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from scrapling import Selector
 
-from . import config, db, net
-from .dates import parse_date_from_url
+from . import config, db, net, publication, xuexi
+from .dates import parse_date_from_url, publication_time
 from .keywords import match_units, match_category
 
 log = logging.getLogger("dcnews")
@@ -39,6 +39,12 @@ def extract_datetime(text: str):
     """从文本中提取首个时间：返回 (date 'YYYY-MM-DD', time 'YYYY-MM-DD HH:MM') 或 (None, None)。"""
     if not text:
         return None, None
+    text = text.strip()
+    if re.search(r"(?:Z|[+-]\d{2}:?\d{2})$", text):
+        day, stamp = publication_time(text)
+        if day:
+            return day, stamp
+    text = re.sub(r"^(20\d{2}-\d{2}-\d{2})-(?=\d{2}:)", r"\1 ", text)
     for pat in DATE_PATTERNS:
         m = re.search(pat, text)
         if m:
@@ -95,10 +101,14 @@ _ARTICLE_PARAGRAPHS = (
     ".TRS_Editor p, .trs_editor p, .articleCon p, .content-article p, "
     "#mainText p, .branch_con_text > p"
 )
+_GOV_HOSTS = {"gov.cn", "www.gov.cn"}
+_GOV_PARAGRAPHS = "#UCAP-CONTENT p, .pages_content p, #zoom p"
+_WORKERS_DAILY_ARTICLE = re.compile(r"/papers/grrb/20\d{2}/\d{2}/\d{2}/\d+/news-\d+\.html")
+_WORKERS_DAILY_PARAGRAPHS = "#ccontent p"
 _PARAGRAPH_BREAK = re.compile(r"(?:<br\b[^>]*>\s*){2,}", re.IGNORECASE)
 _PARAGRAPH_LABEL = re.compile(
-    r"^(?:来源|原标题|作者|责编|责任编辑|编辑|校对|摄影|图片说明|供图|"
-    r"发布日期|发布时间|刊发日期|日期)\s*[:：]")
+    r"^[（(]?\s*(?:来源|原标题|作者|责编|责任编辑|编辑|校对|摄影|图片说明|供图|"
+    r"发布日期|发布时间|发稿时间|刊发日期|日期)\s*[:：]")
 _BARE_BYLINE = re.compile(r"^法治日报全媒体(?:记者|通讯员)[\u4e00-\u9fff·\s]{2,16}$")
 _FANG_DESKTOP = re.compile(r"/\d{4}-\d{2}-\d{2}/(\d+)\.htm")
 _LEGAL_ARTICLE = re.compile(r"/index_article/content/\d{4}-\d{2}/\d{2}/content_\d+\.html?")
@@ -107,14 +117,13 @@ _ORIGINAL_PUBLISHERS = {
     "中新网": (("中国新闻网", "中新网"), "chinanews.com.cn", "chinanews"),
     "新京报": (("新京报",), "bjnews.com.cn", "bjnews"),
     "金台资讯": (("金台资讯", "人民网"), "people.com.cn", "people"),
-    "北京东城": (("北京东城", "东城区人民政府网"), "bjdch.gov.cn", "bjdc_gov"),
     "北京日报": (("北京日报", "京报网"), "bjd.com.cn", "bjd"),
 }
 _CAPTION = re.compile(r"^(?:图[为①②③④⑤\d：:]|资料图|图片[：:])|"
                       r"^.{1,45}(?:摄|供图|制图)[。\s]*$")
 _PARAGRAPH_DATE = re.compile(
     r"^20\d{2}[-/年.]\d{1,2}[-/月.]\d{1,2}日?"
-    r"(?:[ T]+\d{1,2}[:时点]\d{2}(?:[:：]\d{2}|分)?)?"
+    r"(?:[ T]*\d{1,2}[:时点]\d{2}(?:[:：]\d{2}|分)?)?"
     r"(?:\s*来源[:：].*)?$")
 
 
@@ -132,6 +141,126 @@ def _structured_article_data(page):
             graph = node.get("@graph")
             if isinstance(graph, list):
                 yield from (entry for entry in graph if isinstance(entry, dict))
+
+
+def _platform_metadata(page, url):
+    channel = publication.platform_channel(url)
+    identifier = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
+    if channel == "北京日报客户端":
+        marker, id_key = r"\bvar\s+storyInfo\s*=\s*(?=\{)", "id"
+        identifier = identifier.removesuffix(".html")
+    elif channel == "北京时间":
+        marker, id_key = r"\bpage_data\s*:\s*(?=\{)", "gid"
+    elif channel == "北京工会新闻客户端":
+        metadata = {}
+        edition = net.clean_text(page.css("div.newsletter::text").get() or "")
+        for node in page.css(".story-content:not(#storyContent) > div"):
+            label = net.clean_text(node.get_all_text())
+            if match := re.fullmatch(r"来源\s*[:：]\s*(.+)", label):
+                metadata.setdefault("source", match[1])
+            elif publication_time(label)[0]:
+                metadata.setdefault("publishTime", label)
+            elif edition and label == "劳动午报":
+                metadata.setdefault("source", label)
+        if (metadata.get("source") == "劳动午报" and metadata.get("publishTime")
+                and re.fullmatch(r"第\s*\d{1,3}\s*版(?:\s*[:：]\s*.+)?", edition)):
+            metadata["edition"] = edition
+        return metadata
+    else:
+        return {}
+    decoder = json.JSONDecoder()
+    for script in page.css("script:not([src])"):
+        raw = script.text or ""
+        match = re.search(marker, raw)
+        if not match:
+            continue
+        try:
+            metadata, _ = decoder.raw_decode(raw, match.end())
+        except ValueError:
+            continue
+        if isinstance(metadata, dict) and metadata.get(id_key) == identifier:
+            return metadata
+    return {}
+
+
+def _publication_attribution(page, text, url, metadata):
+    """读取稿件署名或来源栏，保留聚合渠道与实际发稿者的区别。"""
+    channel = publication.platform_channel(url)
+    platform = publication.needs_publisher_check(url)
+    labels = [str(metadata.get("news_source") or metadata.get("source") or "")]
+    account = next((net.clean_text(node.get_all_text()) for node in page.css(".bjh-author p")
+                    if net.clean_text(node.get_all_text())), "")
+    if channel == "北京日报客户端" and isinstance(metadata.get("mpsPublisher"), dict):
+        account = net.clean_text(metadata["mpsPublisher"].get("name") or "") or account
+    if account and channel == "北京日报客户端":
+        return "北京日报客户端（北京号）", account
+    for meta in page.css("meta"):
+        name = (meta.attrib.get("name") or meta.attrib.get("property") or "").lower()
+        value = net.clean_text(meta.attrib.get("content", ""))
+        if name in ("source", "content-source", "article:source", "publisher"):
+            labels.append(value)
+        elif name in ("author", "article:author") and platform and publication.is_district_account(value):
+            return channel, value
+    for node in page.css(".article-source, .news-source, .source, .author-name, #js_name"):
+        if value := net.clean_text(node.get_all_text()):
+            labels.append(value)
+    if channel == "新京报":
+        for node in page.css(".left-info em"):
+            value = net.clean_text(node.get_all_text())
+            if match := re.match(r"^来源\s*[:：]\s*(.+)", value):
+                labels.append(match[1])
+    for match in re.finditer(r"(?:^|\s)(?:内容)?来源\s*[:：]\s*([^\n]+)", text[:1400]):
+        labels.append(match[1].strip())
+    labels = [re.sub(r"^(?:内容)?来源\s*[:：]\s*", "", label).strip()
+              for label in labels if 1 <= len(label) <= 50]
+    district = next((label for label in labels if publication.is_district_account(label)), "")
+    if district:
+        return channel, district
+    # 北京号页面的号主有时署在正文末尾。仅用明确的账号落款。
+    if platform and ("北京号" in labels or not labels):
+        paragraphs = page.css("article p, .article-content p, #articleContent p")
+        footer = [node.get_all_text() for node in paragraphs[-8:]]
+        for line in (*footer, *text[-2500:].splitlines()):
+            label = net.clean_text(line)
+            if (label.endswith(("官方发布", "官方账号", "公众号"))
+                    and publication.is_district_account(label)):
+                return channel, label
+    publisher = next((label for label in labels if label not in (
+        "", channel, "北京号", "人民号", "自媒体")), "")
+    if channel == "北京日报客户端" and "北京号" in labels:
+        channel += "（北京号）"
+    return channel, publisher
+
+
+def _paper_position(page, text):
+    for node in page.css('meta[name="paper-position"], [data-paper-position]'):
+        value = node.attrib.get("content") or node.attrib.get("data-paper-position") or ""
+        if position := publication.paper_position(value):
+            return position
+    if match := re.search(r"版面位置\s*[:：]\s*([^\s，。]+)", text[:900]):
+        return publication.paper_position(match.group(1))
+    return ""
+
+
+def merge_article_detail(item, detail):
+    updated = dict(item)
+    stored_date = item.get("pub_date")
+    for field in ("summary", "units", "category", "pub_date", "pub_time", "publisher",
+                  "media", "original_url", "edition", "position", "content", "verified_clip"):
+        if field in ("pub_date", "pub_time") and stored_date and publication.edition(item):
+            continue
+        if (field == "pub_time" and stored_date and detail.get("pub_time") == stored_date
+                and (item.get("pub_time") or "").startswith(stored_date + " ")):
+            continue
+        if detail.get(field):
+            updated[field] = detail[field]
+    if "first_paragraph" in detail:
+        updated["first_paragraph"] = detail["first_paragraph"]
+    title = item.get("title", "")
+    full_title = detail.get("page_title", "")
+    if title.endswith(("...", "…")) and full_title.startswith(title.rstrip(".… ")):
+        updated["title"] = full_title
+    return updated
 
 
 def first_article_paragraph(page, title, extracted_html="", extracted_text=""):
@@ -157,12 +286,21 @@ def first_article_paragraph(page, title, extracted_html="", extracted_text=""):
                     return lead
         return ""
 
-    host = urlsplit(getattr(page, "url", "") or "").hostname
+    parsed_url = urlsplit(getattr(page, "url", "") or "")
+    host = parsed_url.hostname
     specific = {
         "news.fang.com": ".news-detail-content > p",
         "m.fang.com": ".conWord.articleN > p",
         "www.legaldaily.com.cn": ".content-two p, article p",
+        publication.UNION_NEWS_HOST: "#storyContent p",
+        "app.bjtitle.com": ".detail-content p",
     }.get(host)
+    if host in _GOV_HOSTS:
+        specific = _GOV_PARAGRAPHS
+    if host == "www.workercn.cn" and _WORKERS_DAILY_ARTICLE.fullmatch(parsed_url.path):
+        specific = _WORKERS_DAILY_PARAGRAPHS
+    if publication.study_article_id(getattr(page, "url", "")):
+        specific = "article p"
     if host and host.endswith(".ifeng.com") and page.css("div[class^=index_text_]"):
         specific = "div[class^=index_text_] > p:not(.textAlignCenter)"
     if specific and (lead := select_from(page.css(specific))):
@@ -198,7 +336,30 @@ def first_article_paragraph(page, title, extracted_html="", extracted_text=""):
 
 
 def _load_article_page(url, title, options):
+    if publication.study_article_id(url):
+        return xuexi.article_page(url, **options)
+    if identifier := publication.youth_article_id(url):
+        return net.fetch_page(publication.youth_article_url(identifier), **options)
     parsed = urlsplit(url)
+    if parsed.hostname == "www.china.com.cn" and parsed.path.startswith("/txt/"):
+        page = net.fetch_page(url, **options)
+        if page is None or net.clean_text(page.css("title::text").get() or "") != "稿件详情":
+            return page
+        for script in page.css("script:not([src])::text"):
+            link = re.search(r'\bvar\s+linkContent\s*=\s*["\']([^"\']+)["\']', script.get())
+            if not link:
+                continue
+            original = urlsplit(link[1])
+            if (original.scheme not in ("http", "https") or original.netloc != parsed.hostname
+                    or not re.fullmatch(r"/20\d{2}-\d{2}/\d{2}/content_\d+\.shtml", original.path)
+                    or parse_date_from_url(link[1]) != parse_date_from_url(url)):
+                break
+            detail = net.fetch_page(link[1], **options)
+            if (detail is not None and urlsplit(detail.url).hostname == parsed.hostname
+                    and db.normalize_title("".join(detail.css("h1::text").getall())) == db.normalize_title(title)):
+                return detail
+            break
+        return page
     if parsed.hostname in ("news.fang.com", "m.fang.com"):
         # 同一稿件有公开移动版。验证其 canonical 回指到请求的文章。
         _, page = net.fetch_page_with_referer(url, **options)
@@ -285,6 +446,7 @@ def enrich_article(url: str, title: str, summary: str = "", *, retries=1, timeou
                 and db.normalize_title(original["page_title"]) == db.normalize_title(title)
                 and original["pub_date"] == pub_date):
             log.info("头条正文由同题同日的发布方页面取得：%s", original_host)
+            original["original_url"] = candidate
             return original
     return detail
 
@@ -312,19 +474,48 @@ def _enrich_article(url, title, summary, *, retries, timeout):
     text_all = page.get_all_text() or ""
     if any(net.clean_text(node.get_all_text()).startswith(("访问验证", "安全验证", "百度安全验证"))
            for node in page.css("title")):
+        net.record_request(f"原文返回访问验证：{urlsplit(url).hostname}", replace_success=True)
         return out
     out["page_fetched"] = bool(html)
     out["body_url"] = getattr(page, "url", "") or url
-    out["page_title"] = next((net.clean_text(node.get_all_text()) for node in page.css("h1")), "")
+    if (out["body_url"] != url and urlsplit(url).hostname == "www.china.com.cn"
+            and urlsplit(url).path.startswith("/txt/")
+            and urlsplit(out["body_url"]).hostname == "www.china.com.cn"):
+        out["original_url"] = out["body_url"]
+    attribution_url = out["body_url"] if publication.platform_channel(out["body_url"]) else url
+    channel = publication.platform_channel(attribution_url)
+    title_selector = {"北京青年报客户端": ".detail-title", "北京工会新闻客户端": "div.story-title"}.get(channel, "h1")
+    out["page_title"] = next((net.clean_text(node.get_all_text()) for node in page.css(title_selector)), "")
+    metadata = _platform_metadata(page, attribution_url)
+    out["media"], out["publisher"] = _publication_attribution(page, text_all, attribution_url, metadata)
+    if publication.is_union_news_url(attribution_url) and (edition := metadata.get("edition")):
+        out["edition"] = edition
+        out["media"] = "劳动午报"
+    if publication.excluded_publisher({"url": out["body_url"]}):
+        out["original_url"] = out["body_url"]
+    out["position"] = _paper_position(page, text_all)
+    parsed_url = urlsplit(out["body_url"])
+    workers_daily = (parsed_url.hostname == "www.workercn.cn"
+                     and _WORKERS_DAILY_ARTICLE.fullmatch(parsed_url.path))
 
     # 1) 时间：meta 标签优先，其次全文正则，再次 URL
-    d_t = (None, None)
+    d_t = publication_time(metadata.get("publishTime") or metadata.get("publish_time"))
+    if channel == "北京青年报客户端":
+        d_t = extract_datetime(page.css(".detail-time::text").get() or "")
     for meta in page.css("meta"):
+        if d_t[0]:
+            break
         name = (meta.attrib.get("name", "") or meta.attrib.get("property", "")).lower()
         if name in ("publishdate", "publish-date", "pubtime", "publish_time", "article:published_time",
+                    "firstpublishedtime",
                     "og:release_date",
                     "pubdate", "date", "weibo:article:create_at"):
             d_t = extract_datetime(meta.attrib.get("content", ""))
+            if d_t[0]:
+                break
+    if not d_t[0]:
+        for article in _structured_article_data(page):
+            d_t = extract_datetime(str(article.get("datePublished") or ""))
             if d_t[0]:
                 break
     if not d_t[0]:
@@ -351,12 +542,21 @@ def _enrich_article(url, title, summary, *, retries, timeout):
         d_t = parse_date_from_url(url)
     if d_t[0]:
         out["pub_date"], out["pub_time"] = d_t
+        if out.get("edition") and d_t[1].endswith(" 00:00"):
+            out["pub_time"] = d_t[0]
 
     # 2) 正文：GNE 优先
     content = ""
     body_html = ""
     author = ""
-    if GeneralNewsExtractor is not None:
+    if workers_daily:
+        first = first_article_paragraph(page, title)
+        if not first:
+            net.record_request("工人日报电子报文章页未返回正文", replace_success=True)
+            return out
+        out["first_paragraph"] = first
+        content = "\n".join(p.get_all_text(separator="") for p in page.css(_WORKERS_DAILY_PARAGRAPHS))[:3000]
+    elif GeneralNewsExtractor is not None:
         try:
             extractor = getattr(_local, "extractor", None)
             if extractor is None:
@@ -368,11 +568,23 @@ def _enrich_article(url, title, summary, *, retries, timeout):
             author = (res.get("author") or "")[:60]
         except Exception:
             content = ""
-    out["first_paragraph"] = first_article_paragraph(page, title, body_html, content)
-    if branch_paragraphs := page.css(".branch_con_text > p"):
+    if not workers_daily:
+        out["first_paragraph"] = first_article_paragraph(page, title, body_html, content)
+    if urlsplit(url).hostname in _GOV_HOSTS:
+        if not out["first_paragraph"]:
+            net.record_request("中国政府网文章页未返回正文", replace_success=True)
+            return out
+        content = ("\n".join(p.get_all_text(separator="") for p in page.css(_GOV_PARAGRAPHS))[:3000]
+                   or out["first_paragraph"])
+    elif branch_paragraphs := page.css(".branch_con_text > p"):
         content = "\n".join(p.get_all_text(separator="") for p in branch_paragraphs)[:3000]
     elif not content:
         content = text_all[:3000]
+    if (out["media"] == "北京时间" and metadata.get("type") == "video"
+            and not metadata.get("content") and out["publisher"] and d_t[0]):
+        # 无文字稿的视频以发布页的标题为依据，避免把页面导航或关键词当作正文。
+        out["verified_clip"] = True
+        out["first_paragraph"], content = "", ""
     out["content"] = content
 
     # 3) 摘要：优先 meta description，其次正文前 120 字
@@ -381,7 +593,7 @@ def _enrich_article(url, title, summary, *, retries, timeout):
         if (meta.attrib.get("name", "") or "").lower() in ("description", "og:description"):
             desc = net.clean_text(meta.attrib.get("content", ""))
             break
-    out["summary"] = summary or desc or content[:120]
+    out["summary"] = summary or ("" if out.get("verified_clip") else desc or content[:120])
 
     # 4) 单位与分类（结合正文 + 署名区）
     byline = extract_byline(author, text_all, content)
@@ -397,21 +609,27 @@ def enrich_pending(items, limit=None, should_stop=None):
     for it in islice(items, limit):
         if should_stop and should_stop():
             break
+        it = dict(it)
         url, title = it["url"], it["title"]
+        edition = publication.edition(it)
         try:
             with net.source_requests(should_stop):
                 r = enrich_article(url, title, it["summary"] or "")
         except Exception:
             log.warning("详情富化失败：%s", url, exc_info=True)
-            db.bump_enrich_attempt(url)
+            db.bump_enrich_attempt(url, edition=edition)
             continue
         if should_stop and should_stop():
             break
-        if r["summary"] or r["pub_date"]:
+        if any(r.get(field) for field in ("summary", "pub_date", "publisher", "original_url", "position")):
+            article = merge_article_detail(it, r)
             db.update_enrichment(
-                url, r["summary"], r["units"], r["category"],
-                r["pub_date"], r["pub_time"],
+                url, r.get("summary", ""), r.get("units", []), r.get("category", ""),
+                article.get("pub_date", ""), article.get("pub_time", ""),
+                publisher=r.get("publisher", ""), original_url=r.get("original_url", ""),
+                edition=edition, position=r.get("position", ""), media=r.get("media", ""),
+                source_excluded=publication.excluded_publisher(article),
             )
             done += 1
-        db.bump_enrich_attempt(url)
+        db.bump_enrich_attempt(url, edition=edition)
     return done

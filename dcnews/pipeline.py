@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """流程编排：单周期监听抓取、按日期区间补爬。"""
 import logging
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from itertools import islice, zip_longest
 
-from . import config, db, net, sources
-from .enrich import enrich_article, enrich_pending
+from . import config, db, net, publication, sources
+from .enrich import enrich_article, enrich_pending, merge_article_detail
 from .keywords import match_units, match_category
 from .screening import NewsScreening
 
@@ -29,22 +30,13 @@ def _check_body(item, should_stop):
         return {}
 
 
-def _apply_article_detail(item, detail):
-    item = dict(item)
-    for field in ("summary", "units", "category", "pub_date", "pub_time"):
-        if detail.get(field):
-            item[field] = detail[field]
-    if "first_paragraph" in detail:
-        item["first_paragraph"] = detail["first_paragraph"]
-    if detail.get("content"):
-        item["content"] = detail["content"]
-    return item
-
-
-def _verify_text_sources(items, should_stop):
+def _verify_text_sources(items, should_stop, *, require_date=False):
     targets = {item["url"]: item for item in items
-               if item["source_key"] in sources.BODY_REQUIRED_SOURCE_KEYS
-               and not item.get("first_paragraph") and not db.exists_news(item["url"])}
+               if (item["source_key"] in sources.BODY_REQUIRED_SOURCE_KEYS or item.get("check_lead_relevance")
+                   or (require_date and not item.get("pub_date"))
+                   or publication.needs_publisher_check(item["url"]))
+               and not (item.get("first_paragraph") or item.get("verified_clip"))
+               and not db.exists_news(item["url"], publication.edition(item))}
     if not targets:
         return items, 0
     verified = {}
@@ -54,7 +46,7 @@ def _verify_text_sources(items, should_stop):
                 lambda item: _check_body(item, should_stop), targets.values())):
             if should_stop and should_stop():
                 break
-            if detail.get("first_paragraph"):
+            if detail.get("first_paragraph") or detail.get("verified_clip"):
                 verified[url] = detail
             else:
                 failed[targets[url]["source_key"]] += 1
@@ -63,11 +55,12 @@ def _verify_text_sources(items, should_stop):
     eligible = []
     for item in items:
         url = item["url"]
-        if (item["source_key"] not in sources.BODY_REQUIRED_SOURCE_KEYS
-                or item.get("first_paragraph") or url not in targets):
+        if url not in targets or item.get("first_paragraph") or item.get("verified_clip"):
             eligible.append(item)
         elif url in verified:
-            eligible.append(_apply_article_detail(item, verified[url]))
+            updated = merge_article_detail(item, verified[url])
+            if not publication.excluded_publisher(updated):
+                eligible.append(updated)
     return eligible, sum(failed.values())
 
 
@@ -77,27 +70,38 @@ def _in_window(item, start, end):
 
 
 def _store_items(items, should_stop=None, date_from=None, date_to=None,
-                 screening=None, source_key=None):
+                 screening=None, source_key=None, *, backfill=False):
     """筛选候选并在入库前执行已启用的 DeepSeek 二筛。"""
+    items = [item for item in items if not publication.excluded_publisher(item)]
     hits, per_source = sources.filter_dongcheng(items)
-    counts = Counter()
     checked = {db.url_key(it["url"]) for it in hits}
-    candidates = []
-    deferred = 0
-    for it in items:
+    pending = defaultdict(list)
+    # 先补查标题明确采用「东城」简称、却缺少完整区名的候选。
+    for it in sorted(items, key=lambda item: not (
+            item["source_key"] in sources.BEIJING_MEDIA_KEYS and "东城" in item["title"])):
         if should_stop and should_stop():
             break
         url = it["url"]
         key = db.url_key(url)
-        if key in checked or not db.should_check_body(url):
+        if (key in checked or not _in_window(it, date_from, date_to)
+                or not db.should_check_body(url, publication.edition(it))):
             continue
         checked.add(key)
-        src = it["source_key"]
-        if counts[src] >= config.BODY_SCAN_PER_SOURCE:
-            deferred += 1
-            continue
-        counts[src] += 1
-        candidates.append(it)
+        pending[it["source_key"]].append(it)
+
+    candidates = []
+    for articles in pending.values():
+        if backfill:
+            by_day = defaultdict(list)
+            for item in articles:
+                by_day[item.get("pub_date") or ""].append(item)
+            ordered_days = sorted(by_day, key=lambda day: (not day, day))
+            rounds = zip_longest(*(by_day[day] for day in ordered_days))
+            by_date = (item for group in rounds for item in group if item is not None)
+            candidates.extend(islice(by_date, config.BACKFILL_BODY_SCAN_PER_SOURCE))
+        else:
+            candidates.extend(articles[:config.BODY_SCAN_PER_SOURCE])
+    deferred = sum(map(len, pending.values())) - len(candidates)
 
     unmatched, unavailable = [], []
     body_failed = 0
@@ -116,7 +120,7 @@ def _store_items(items, should_stop=None, date_from=None, date_to=None,
                         failed_sources[it["source_key"]] += 1
                         first_errors.setdefault(it["source_key"], error)
                     continue
-                item = _apply_article_detail(it, result)
+                item = merge_article_detail(it, result)
                 body_hits, _ = sources.filter_dongcheng([item], include_body=True)
                 if body_hits:
                     hits.append(item)
@@ -138,9 +142,21 @@ def _store_items(items, should_stop=None, date_from=None, date_to=None,
                       match_category(it["title"], it.get("summary", "")))
         eligible.append(it)
 
-    eligible, unreadable = _verify_text_sources(eligible, should_stop)
+    eligible, unreadable = _verify_text_sources(eligible, should_stop, require_date=backfill)
     body_failed += unreadable
-    eligible = [it for it in eligible if _in_window(it, date_from, date_to)]
+    verified = []
+    for item in eligible:
+        if not _in_window(item, date_from, date_to) or (backfill and not item.get("pub_date")):
+            continue
+        if item.get("check_lead_relevance"):
+            # 全文检索可能只在地址或尾注里命中，这里按原文有效首段复查。
+            evidence = dict(item, summary=item.get("first_paragraph") or "")
+            matched, _ = sources.filter_dongcheng([evidence])
+            if not matched:
+                continue
+            item.update(keyword=evidence["keyword"], match_level=evidence["match_level"])
+        verified.append(item)
+    eligible = verified
     if screening is not None:
         screening.enqueue(eligible, date_from, date_to)
         inserted, dup = screening.drain(source_key)
@@ -234,12 +250,15 @@ def backfill_report(date_from, date_to=None, should_stop=None):
         if src.key in search_keys:
             mode = "站内检索"
             max_pages = config.SEARCH_MAX_PAGES
+        elif hasattr(src, "fetch_history"):
+            mode = getattr(src, "backfill_mode", "栏目分页")
+            max_pages = config.SEARCH_MAX_PAGES
         elif hasattr(src, "search"):
             mode = "按日期回溯"
         items, status = sources.collect_source(
             src, date_from, date_to, should_stop, max_pages=max_pages)
         new, dup, _, inserted, remaining, errors = _store_items(
-            items, should_stop, date_from, date_to, screening=screening, source_key=src.key)
+            items, should_stop, date_from, date_to, screening=screening, source_key=src.key, backfill=True)
         if screening is None:
             enrich_pending([it for it in inserted if not it.get("content")],
                            limit=60, should_stop=should_stop)

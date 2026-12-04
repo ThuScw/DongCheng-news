@@ -9,14 +9,13 @@
   列宽  ：B≈9.8 C≈59 D≈142.3 E≈7.8 F≈8.2 G≈27.8 H≈25 I≈28.8 J≈14.2
 """
 import os
-import re
 import tempfile
 from datetime import datetime
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, Side
 
-from . import config, db
+from . import config, db, keywords, publication
 
 HEADERS = ["序号", "日期", "媒体名称", None, "版面", "位置",
            "涉及单位1", "涉及单位2", "涉及单位3", "关键词1"]
@@ -27,7 +26,7 @@ THIN = Border(*[Side(style="thin")] * 4)
 MEDIA_FALLBACK = {
     "cctv": "央视网", "chinadaily": "中国日报", "thepaper": "澎湃新闻",
     "chinanews": "中新网", "qianlong": "千龙网", "bjnews": "新京报",
-    "cri": "国际在线", "bjdc_gov": "东城区人民政府网",
+    "cri": "国际在线",
 }
 
 
@@ -46,11 +45,12 @@ def _safe_text(v):
 
 
 def _dedupe_rows(rows):
-    """导出侧兜底去重：同媒体 + 同标题 + 同日期只保留一条。"""
+    """旧新闻库可能有重复条目，同版合并、跨版保留。"""
     seen, out = set(), []
     for r in rows:
         key = (db.normalize_title(r.get("title", "")),
-               r.get("media") or "", r.get("pub_date") or "")
+               r.get("media") or "", r.get("publisher") or "", r.get("pub_date") or "",
+               publication.edition_key(publication.edition(r)))
         if key in seen:
             continue
         seen.add(key)
@@ -84,25 +84,24 @@ def build_sheet(rows, d_from, d_to, title=None):
         excel_row = i + 3
         ws.row_dimensions[excel_row].height = 24
         d = _parse_date(r.get("pub_date"))
-        units = (r.get("units") or "").split("、")
+        units = [name.strip() for name in (r.get("units") or "").split("、") if name.strip()][:3]
         units += [""] * (3 - len(units))
-        # 版面：电子报源的摘要形如“【版面】第3版北京新闻｜正文……”
-        banmian = ""
-        m = re.match(r"【版面】([^｜|]+)", r.get("summary") or "")
-        if m:
-            banmian = m.group(1).strip()
+        media = publication.display_media(r) or MEDIA_FALLBACK.get(r.get("source_key"))
+        page = publication.edition(r)
+        position = publication.paper_position(r.get("position")) if page else ""
+        category = keywords.match_priority_category(r.get("title"), r.get("summary")) or r.get("category")
+        original = publication.article_link(r)
         values = [
             f"=ROW()-2",                                   # 序号（与模板一致）
             d,                                             # 日期
-            _safe_text(r.get("media") or MEDIA_FALLBACK.get(
-                r.get("source_key"), r.get("source_key") or "未知来源")),
+            _safe_text(media) or None,
             _safe_text(r.get("title") or ""),              # 标题
-            _safe_text(banmian) or None,                   # 版面（电子报填写）
-            None,                                          # 位置
+            publication.edition_number(page) or _safe_text(page) or None,
+            position or None,
             _safe_text(units[0]) or None,
             _safe_text(units[1]) or None,
             _safe_text(units[2]) or None,
-            _safe_text(r.get("category") or "综合"),
+            _safe_text(category) if category and category != "综合" else None,
         ]
         for col, v in enumerate(values, start=1):
             c = ws.cell(row=excel_row, column=col, value=v)
@@ -117,6 +116,9 @@ def build_sheet(rows, d_from, d_to, title=None):
                                         vertical="center")
             else:
                 c.alignment = Alignment(vertical="center", wrap_text=False)
+            if col == 4 and original:
+                c.hyperlink = original
+                c.font = Font(name="宋体", size=12, color="0563C1", underline="single")
 
     # 列宽（与模板一致）
     for col, w in COL_WIDTHS.items():

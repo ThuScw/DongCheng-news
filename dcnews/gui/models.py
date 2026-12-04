@@ -163,12 +163,18 @@ class SourceTableModel(QAbstractTableModel):
             sampled, readable = r.get("body_sampled", 0), r.get("body_readable", 0)
             if not sampled:
                 return ("未抽样", "gray")
+            if not readable and r.get("verified_clips"):
+                return ("视频已核验", "green")
             if not readable:
                 return ("正文未读", "danger")
             if readable < sampled:
                 return ("部分可读", "gold")
             return ("正文可读", "green")
         if role == Qt.ToolTipRole:
+            if col == 3 and r.get("undated_candidates") is not None:
+                return f"当前配置入口返回的候选，其中 {r['undated_candidates']} 条日期待核实"
+            if col == 5 and r.get("verified_clips"):
+                return f"另有 {r['verified_clips']} 个样本核验到了视频发布页"
             if col == 7:
                 return "\n".join(filter(None, (r.get("error"), r.get("body_error"))))
             if col == 0:

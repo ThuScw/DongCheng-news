@@ -93,6 +93,8 @@ HTTP_TIMEOUT = 25
 ENRICH_LIMIT_PER_SOURCE = 40
 # 每轮最多补查各源多少条初筛未命中、尚未检查过正文的候选。
 BODY_SCAN_PER_SOURCE = 6
+# 手动补爬会按发布日期轮流补查正文，每源总量单独限额。
+BACKFILL_BODY_SCAN_PER_SOURCE = 24
 BODY_SCAN_WORKERS = 8
 BODY_SCAN_CACHE_DAYS = 7
 # 单篇文章最大富化尝试次数（避免死链每周期重复请求）
@@ -105,6 +107,3 @@ EPAPER_MAX_BACKFILL_DAYS = 180
 SEARCH_MAX_PAGES = 10
 # 断点判定：心跳缺失超过 N 个周期视为中断
 INTERRUPT_FACTOR = 2
-
-# 东城区人民政府门户网站
-BJDC_GOV_URL = "https://www.bjdch.gov.cn/"

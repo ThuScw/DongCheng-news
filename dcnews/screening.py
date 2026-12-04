@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 import requests
 
-from . import db, llm_config, net, sources
-from .enrich import enrich_article
+from . import db, llm_config, net, publication, sources
+from .enrich import enrich_article, merge_article_detail
 
 log = logging.getLogger("dcnews")
 
@@ -123,7 +123,7 @@ class NewsScreening:
         for article in articles:
             item = {name: value for name, value in article.items() if name != "content"}
             payload = {"article": item, "date_from": date_from, "date_to": date_to}
-            rows.append((db.url_key(item["url"]), item["source_key"],
+            rows.append((db.article_key(item), item["source_key"],
                          json.dumps(payload, ensure_ascii=False)))
         db.enqueue_screening(rows)
 
@@ -164,7 +164,16 @@ class NewsScreening:
             if lead is None:
                 lead = ""
                 if (article["url"] or "").startswith(("https://", "http://")):
-                    lead = self._read_detail(dict(article)).get("first_paragraph") or ""
+                    detail = self._read_detail(dict(article))
+                    labeled = merge_article_detail(dict(article), detail)
+                    if publication.excluded_publisher(labeled):
+                        db.update_enrichment(article["url"], "", [], "",
+                                             publisher=labeled.get("publisher", ""),
+                                             edition=publication.edition(labeled),
+                                             source_excluded=True)
+                        db.resolve_historical_screening(key, lease, news_id, None)
+                        continue
+                    lead = detail.get("first_paragraph") or ""
             try:
                 decision = self.classify(article["title"], lead)
             except ScreeningUnavailable as exc:
@@ -204,25 +213,30 @@ class NewsScreening:
             pending = json.loads(candidate)
             article = pending["article"]
             source = article["source_key"]
-            if source in ("toutiao", "baidu") and not sources.aggregate_article_allowed(article["url"]):
+            if (publication.excluded_publisher(article)
+                    or (source in ("toutiao", "baidu")
+                        and not sources.aggregate_article_allowed(article["url"]))):
                 db.resolve_screening(key, lease)
                 continue
-            if db.exists_news(article["url"]):
+            if db.exists_news(article["url"], publication.edition(article)):
                 db.resolve_screening(key, lease)
                 duplicates += 1
                 continue
 
-            if not article.get("first_paragraph"):
+            if not (article.get("first_paragraph") or article.get("verified_clip")):
                 detail = self._read_detail(article)
-                if not detail.get("first_paragraph"):
+                article = merge_article_detail(article, detail)
+                if publication.excluded_publisher(article):
+                    db.resolve_screening(key, lease)
+                    continue
+                if not (detail.get("first_paragraph") or detail.get("verified_clip")):
                     db.defer_screening(key, lease, candidate,
                                        0 if self._stopped() else ARTICLE_RETRY_SECONDS)
                     deferred += 1
                     continue
-                for field in ("summary", "units", "category", "pub_date", "pub_time"):
-                    if detail[field]:
-                        article[field] = detail[field]
-                article["first_paragraph"] = detail["first_paragraph"]
+                # 正文只用于当前规则识别，不写入重试队列。
+                article.pop("content", None)
+                pending["article"] = article
 
             day = article.get("pub_date")
             start, end = pending["date_from"], pending["date_to"]
@@ -234,7 +248,7 @@ class NewsScreening:
                 duplicates += 1
                 continue
             try:
-                decision = self.classify(article["title"], article["first_paragraph"])
+                decision = self.classify(article["title"], article.get("first_paragraph") or "")
             except ScreeningUnavailable as exc:
                 db.defer_screening(key, lease, json.dumps(pending, ensure_ascii=False),
                                    0 if self._stopped() else API_RETRY_SECONDS)

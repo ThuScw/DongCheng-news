@@ -4,6 +4,7 @@
 Scrapling 为核心抓取引擎（https://github.com/D4Vinci/Scrapling），
 其自适应选择器可在页面结构微调时保持解析稳定。
 """
+import json
 import logging
 import sys
 import threading
@@ -174,6 +175,19 @@ def fetch_page_decoded(url, encoding="gb18030", retries=1, timeout=None):
         return Selector(content=response.text, url=response.url or url)
 
     return _request(url, fetch, retries)
+
+
+def fetch_json_page(url):
+    """读取官网公开页面所用的 JSON，与正文共用网络和证书处理。"""
+    page = fetch_page(url, retries=0)
+    if page is None:
+        return None
+    try:
+        raw = page.body
+        return json.loads(decode_any(raw) if isinstance(raw, bytes) else raw)
+    except (TypeError, ValueError):
+        record_request(f"公开列表返回的内容不是 JSON：{url}", replace_success=True)
+        return None
 
 
 def get_session() -> requests.Session:

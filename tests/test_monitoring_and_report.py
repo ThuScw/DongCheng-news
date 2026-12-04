@@ -1,4 +1,5 @@
 from datetime import date, datetime, timedelta
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from curl_cffi import CurlECode, CurlError
 from openpyxl import load_workbook
 from scrapling import Selector
 
-from dcnews import config, db, enrich, exporter, health, net, pipeline, sources
+from dcnews import config, db, enrich, exporter, health, keywords, net, pipeline, sources
 
 
 def _item(url, title, day="", source="test"):
@@ -91,12 +92,14 @@ def test_health_distinguishes_listing_from_readable_articles(monkeypatch):
 
     def body(url, *_args, **_kwargs):
         calls.append(url)
-        return {"first_paragraph": "东城区居民今天参加展览。" if url.endswith("/1") else ""}
+        return {"first_paragraph": "东城区居民今天参加展览。" if url.endswith("/1") else "",
+                "verified_clip": url.endswith("/2")}
 
     monkeypatch.setattr(sources, "ALL_SOURCES", [Sample()])
     monkeypatch.setattr(health, "enrich_article", body)
     [result], summary = health.check_all(workers=1)
     assert (result["count"], result["hits"], result["body_readable"], result["body_sampled"]) == (5, 5, 1, 3)
+    assert (result["undated_candidates"], result["verified_clips"]) == (5, 1)
     assert summary["with_body"] == 1 and len(calls) == 3
 
 
@@ -253,6 +256,111 @@ def test_cross_day_title_and_reviewed_filtered_export(fresh_db):
     assert exporter.export_range(media="其他媒体") is None
     fresh_db.set_report_excluded(skip["id"], False)
     assert len(db.report_rows(old, old)) == 2
+
+
+def test_old_database_migrates_paper_pages_and_hides_district_publications(tmp_path, monkeypatch):
+    path = tmp_path / "prior.db"
+    day = "2023-01-01"
+    title = "东城区总工会凝聚起职工干事创业强大合力"
+    original = "https://ldwb.workerbj.cn/content/2023-01/01/content_123.htm"
+    official = "https://www.bjdch.gov.cn/ywdt/dcyw/202301/t20230101_1234.html"
+    legacy = sqlite3.connect(path)
+    with legacy:
+        legacy.execute(
+            """CREATE TABLE news (
+                 id INTEGER PRIMARY KEY, url_hash TEXT UNIQUE, url TEXT, title TEXT, media TEXT,
+                 source_key TEXT, pub_date TEXT, pub_time TEXT, summary TEXT, keyword TEXT,
+                 match_level INTEGER, units TEXT, category TEXT, fetched_at TEXT
+               )""")
+        legacy.executemany(
+            "INSERT INTO news (url_hash,url,title,media,source_key,pub_date,summary) VALUES (?,?,?,?,?,?,?)",
+            [(db.url_key(original), original, title, "劳动午报", "epaper_ldwb", day, "【版面】第01版·头版"),
+             (db.url_key(official), official, "东城要闻", "东城区人民政府网", "bjdc_gov", day, "")],
+        )
+    legacy.close()
+    db.reset_conn()
+    monkeypatch.setattr(config, "DB_PATH", str(path))
+    try:
+        db.init_db()
+        [old] = db.report_rows(day, day)
+        assert old["edition"] == "第01版·头版"
+        assert db.get_conn().execute("SELECT COUNT(*) FROM news").fetchone()[0] == 2
+        assert db.dashboard_stats()["total"] == 1
+        candidate = {"url": original, "title": title, "media": "劳动午报", "pub_date": day}
+        assert not db.insert_news({**candidate, "edition": "第1版"})
+        assert db.insert_news({**candidate, "edition": "第4版", "position": "头条"})
+        assert len(db.report_rows(day, day)) == 2
+        db.init_db()
+        assert len(db.report_rows(day, day)) == 2
+    finally:
+        db.reset_conn()
+
+
+def test_report_retains_two_paper_pages_and_links_titles(fresh_db, tmp_path):
+    day = "2023-01-01"
+    title = "东城区总工会凝聚起职工干事创业强大合力"
+    article = {
+        "url": "https://ldwb.workerbj.cn/content/2023-01/01/content_123.htm",
+        "title": title, "media": "劳动午报", "pub_date": day, "source_key": "epaper_ldwb",
+        "category": "综合", "units": ["东城区总工会"],
+    }
+    assert fresh_db.insert_news({**article, "edition": "第01版：头版"})
+    assert fresh_db.insert_news({**article, "edition": "第04版：工会", "position": "头条"})
+    assert not fresh_db.insert_news({**article, "url": article["url"] + "?share=1", "edition": "4"})
+    report = exporter.export_range(day, day, out_path=tmp_path / "report.xlsx")
+    workbook = load_workbook(report)
+    try:
+        first, fourth = list(workbook.active.iter_rows(min_row=3))
+        assert [first[4].value, fourth[4].value] == [1, 4]
+        assert [first[5].value, fourth[5].value] == [None, "头条"]
+        assert first[6].value == "东城区总工会" and first[9].value is None
+        assert all(row[3].value == title and row[3].hyperlink.target == article["url"]
+                   for row in (first, fourth))
+    finally:
+        workbook.close()
+
+
+@pytest.mark.parametrize(("title", "body", "category"), [
+    ("精品旧书展销颇受读者青睐", "王府井建管办参与筹备。", "文化"),
+    ("京城元旦假日消费开门红", "报道涉及王府井和新隆福公司。", "消费"),
+    ("皇城景山片区加快保护性修缮", "", "城市更新"),
+    ("一周消息", "", ""),
+])
+def test_report_topic_uses_historical_labels(title, body, category):
+    assert keywords.match_category(title, body) == category
+
+
+@pytest.mark.parametrize(("title", "body", "category"), [
+    ("东城区举办国际论坛", "", "重大活动"),
+    ("东城区推进重点项目签约", "", "经济发展"),
+    ("东城区完善公共文化服务", "", "文化建设"),
+    ("胡同改造后开放", "", "城市更新"),
+    ("东城区开展市容秩序整治", "", "城市管理"),
+    ("一周消息", "街道通过接诉即办解决居民反映的问题。", "民生治理"),
+    ("以东城故事为主题的网络微短剧上线", "", "涉区网络作品"),
+    ("东城城市更新项目集中开工", "活动涉及民生治理。", "城市更新"),
+    ("东城区社区举办活动并发布视频", "", ""),
+])
+def test_report_classifies_priority_topics(title, body, category):
+    assert keywords.match_category(title, body) == category
+
+
+def test_report_export_applies_priority_topics_to_existing_rows(fresh_db, tmp_path):
+    day = "2026-11-12"
+    title = "街道发布一周消息"
+    fresh_db.insert_news({
+        "url": "https://example.com/report-update", "title": title, "media": "测试媒体", "pub_date": day,
+        "summary": "街道通过接诉即办解决居民反映的问题。", "category": "基层治理",
+    })
+    report = exporter.export_range(day, day, out_path=tmp_path / "topics.xlsx")
+    workbook = load_workbook(report)
+    try:
+        assert workbook.active["J2"].value == "关键词1"
+        assert workbook.active["J3"].value == "民生治理"
+        assert workbook.active.max_column == 10
+    finally:
+        workbook.close()
+    assert fresh_db.report_rows(day, day)[0]["category"] == "基层治理"
 
 
 def test_desktop_restart_resumes_backfill_and_can_exit(monkeypatch, fresh_db):

@@ -20,7 +20,7 @@ BODY_SAMPLE_SIZE = 3
 
 def _sample_bodies(hits, items, should_stop):
     """优先抽东城候选，再用其他不同链接补足样本。"""
-    readable = sampled = 0
+    readable = clips = sampled = 0
     first_error = ""
     seen = set()
     for item in chain(hits, items):
@@ -33,16 +33,20 @@ def _sample_bodies(hits, items, should_stop):
         sampled += 1
         with net.source_requests(should_stop) as status:
             try:
-                detail = enrich_article(url, item["title"], retries=0, timeout=8)
-                if detail["first_paragraph"]:
+                detail = enrich_article(url, item["title"], retries=0, timeout=8,
+                                        media=item.get("media", ""), pub_date=item.get("pub_date", ""))
+                if detail.get("first_paragraph"):
                     readable += 1
+                    continue
+                if detail.get("verified_clip"):
+                    clips += 1
                     continue
             except Exception as exc:
                 status["errors"].append(type(exc).__name__)
         if not first_error:
             first_error = (status["errors"] or [
                 f"{urlsplit(url).hostname} 的抽样文章未提取到首段"])[0]
-    return readable, sampled, first_error
+    return readable, clips, sampled, first_error
 
 
 def check_all(window_days=3, workers=16, should_stop=None):
@@ -64,11 +68,12 @@ def check_all(window_days=3, workers=16, should_stop=None):
         items, outcome = sources.collect_source(src, date_from, date_to, should_stop)
         failed = outcome["error"] and not outcome["partial"]
         hits = sources.filter_dongcheng(items)[0]
-        readable, sampled, body_error = _sample_bodies(hits, items, should_stop)
+        readable, clips, sampled, body_error = _sample_bodies(hits, items, should_stop)
         return {**outcome, "key": src.key, "kind": kind,
                 "count": -1 if failed else len(items),
+                "undated_candidates": sum(not item.get("pub_date") for item in items),
                 "hits": len(hits), "body_readable": readable,
-                "body_sampled": sampled, "body_error": body_error,
+                "verified_clips": clips, "body_sampled": sampled, "body_error": body_error,
                 "seconds": round(time.time() - t0, 1)}
 
     raw = []
@@ -90,6 +95,7 @@ def check_all(window_days=3, workers=16, should_stop=None):
     with_hits = [r for r in results if r.get("hits", 0) > 0]
     sampled = sum(bool(r.get("body_sampled")) for r in results)
     with_body = sum(bool(r.get("body_readable")) for r in results)
+    only_video = sum(bool(r.get("verified_clips")) and not r.get("body_readable") for r in results)
     summary = {
         "total": len(results),
         "alive": len(results) - len(failed),
@@ -100,6 +106,7 @@ def check_all(window_days=3, workers=16, should_stop=None):
         "body_sampled": sampled,
         "with_body": with_body,
         "without_body": sampled - with_body,
+        "only_video": only_video,
         "window": f"{date_from} ~ {date_to}",
     }
     log.info("SOURCE_HEALTH window=%s alive=%d degraded=%d failed=%d with_hits=%d",

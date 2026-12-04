@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDateEdit, QFrame,
                                QSplitter, QStackedWidget, QTableView,
                                QVBoxLayout, QWidget)
 
-from ... import db
+from ... import db, publication
 from ..app import export_report
 from ..models import LLM_STATUS, NewsTableModel, PillDelegate
 from ..widgets import (Badge, Card, Divider, EmptyState, PageHeader,
@@ -432,7 +432,7 @@ class NewsPage(QWidget):
         self._report_btn.setText(
             "恢复纳入周报" if row["excluded_from_report"] else "排除出周报")
         self._d_title.setText(row.get("title") or "（无标题）")
-        media = row.get("media") or row.get("source_key") or "—"
+        media = publication.display_media(row) or row.get("source_key") or "—"
         day = row.get("pub_date")
         if day:
             clock = (row.get("pub_time") or "").removeprefix(day).strip()
@@ -440,9 +440,11 @@ class NewsPage(QWidget):
         else:
             fetched = (row.get("fetched_at") or "")[:10] or "—"
             stamp = f"发布日期未知 · 抓取日期 {fetched}"
-        self._d_meta.setText(f"{media} · {stamp}")
+        self._d_meta.setText(" · ".join(filter(None, (
+            media, stamp, publication.edition(row), row.get("position")))))
 
-        self._d_category.setText(row.get("category") or "综合")
+        category = row.get("category")
+        self._d_category.setText(category if category and category != "综合" else "待分类")
         label, tone = LLM_STATUS[row.get("llm_decision")]
         evidence = "（仅标题）" if row.get("llm_title_only") else ""
         self._d_screening.setText(f"LLM {label}{evidence}")
@@ -453,7 +455,7 @@ class NewsPage(QWidget):
         keyword = row.get("keyword") or ""
         self._d_keyword.setText(f"命中关键词：{keyword}" if keyword else "")
 
-        self._current_url = (row.get("url") or "").strip()
+        self._current_url = publication.article_link(row)
         self._d_url.setText(self._current_url or "无原文链接")
         self._open_btn.setEnabled(bool(self._current_url))
 
