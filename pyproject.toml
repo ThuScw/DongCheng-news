@@ -27,4 +27,4 @@ dcnew-gui = "dcnews.gui.__main__:main"
 packages = ["dcnews", "dcnews.gui", "dcnews.gui.pages"]
 
 [tool.setuptools.package-data]
-"dcnews.gui" = ["assets/*.png"]
+"dcnews.gui" = ["assets/*.png", "assets/*.svg"]

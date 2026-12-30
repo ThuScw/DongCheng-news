@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout,
                                QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QVBoxLayout)
 
+from ..widgets import Card
 from ... import llm_config
 from ...screening import NewsScreening, ScreeningUnavailable
 
@@ -32,10 +33,13 @@ class ScreeningSettingsDialog(QDialog):
     def _build(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(12)
+        layout.setSpacing(16)
+        panel = Card(spacing=14)
+        layout.addWidget(panel)
         form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         form.setSpacing(10)
-        self._enabled = QCheckBox("启用新闻筛查")
+        self._enabled = QCheckBox("自动筛查新稿，并补查库中未校验的稿件")
         self._provider = QComboBox()
         for key, provider in llm_config.PROVIDERS.items():
             self._provider.addItem(provider.name, key)
@@ -45,30 +49,35 @@ class ScreeningSettingsDialog(QDialog):
         self._model.setPlaceholderText("控制台提供的模型 ID 或接入点 ID")
         self._key = QLineEdit()
         self._key.setEchoMode(QLineEdit.Password)
-        self._key.setPlaceholderText("粘贴所选厂商的 API Key")
+        self._key.setPlaceholderText("粘贴密钥")
         self._key.setInputMethodHints(Qt.ImhHiddenText | Qt.ImhSensitiveData)
-        form.addRow(self._enabled)
         form.addRow("模型厂商", self._provider)
         form.addRow("API 地址", self._base_url)
         form.addRow("模型 ID", self._model)
         form.addRow("API Key", self._key)
-        layout.addLayout(form)
+        panel.body.addLayout(form)
 
-        help_text = QLabel("配置保存在数据目录的 .env。测试连接会发送一条模拟稿件。")
+        panel.body.addWidget(self._enabled)
+        help_text = QLabel("校验时会把标题和首段发给所选服务。测试时只发送一条模拟稿件。"
+                           "配置保存在本机数据目录的 .env 文件中。")
         help_text.setObjectName("Muted")
         help_text.setWordWrap(True)
-        layout.addWidget(help_text)
+        panel.body.addWidget(help_text)
         self._status = QLabel()
         self._status.setTextFormat(Qt.PlainText)
         self._status.setWordWrap(True)
+        self._status.setObjectName("Muted")
         layout.addWidget(self._status)
         buttons = QHBoxLayout()
         self._test = QPushButton("测试连接")
         self._test.setObjectName("Secondary")
-        self._save = QPushButton("保存")
+        self._test.setFixedWidth(108)
+        self._save = QPushButton("保存配置")
         self._save.setObjectName("Primary")
         cancel = QPushButton("取消")
         cancel.setObjectName("Ghost")
+        for button in (self._test, cancel, self._save):
+            button.setCursor(Qt.PointingHandCursor)
         buttons.addWidget(self._test)
         buttons.addStretch()
         buttons.addWidget(cancel)
@@ -123,12 +132,13 @@ class ScreeningSettingsDialog(QDialog):
             return
         if self.ctx.jobs.submit(self._probe, settings, self.ctx.stop_jobs.is_set,
                                 on_done=self._on_test_done, on_error=self._on_test_error):
-            self._status.setText("正在测试所选模型…")
+            self._status.clear()
             self._set_testing(True)
         else:
             self._status.setText("后台任务繁忙，请稍后重试。")
 
     def _set_testing(self, testing):
+        self._test.setText("测试中…" if testing else "测试连接")
         for widget in (self._provider, self._base_url, self._model, self._key,
                        self._test, self._save):
             widget.setEnabled(not testing)
@@ -141,7 +151,7 @@ class ScreeningSettingsDialog(QDialog):
                 "本文推荐十家培训机构，点击链接即可领取报名优惠。")
         except ScreeningUnavailable as exc:
             return f"测试失败 · {exc}"
-        return f"连接成功 · 模拟稿件返回 {decision}，预期为 0。"
+        return "连接成功，模拟稿件已被排除。" if decision == 0 else "连接成功，但模型未排除模拟广告稿件。"
 
     def _on_test_done(self, result):
         self._set_testing(False)

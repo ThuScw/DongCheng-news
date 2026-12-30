@@ -44,6 +44,137 @@ def test_backfill_dialog_contains_only_one_visible_date_picker(window):
     assert dates == (start.toString("yyyy-MM-dd"), today.toString("yyyy-MM-dd"))
 
 
+def test_media_and_article_navigation(window, fresh_db):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+
+    today = date.today()
+    for i, (media, age) in enumerate((("日报", 0), ("晚报", 3), ("日报", 1),
+                                     ("晚报", 14), ("晚报", 19), ("日报", 3))):
+        fresh_db.insert_news({"url": f"https://example.com/media/{i}", "title": f"报道 {i}",
+                              "media": media, "pub_date": (today - timedelta(days=age)).isoformat()})
+    with fresh_db.get_conn() as conn:
+        conn.execute("UPDATE news SET llm_decision=0 WHERE title='报道 5'")
+    assert fresh_db.top_media() == [{"media": "日报", "count": 2}, {"media": "晚报", "count": 1}]
+    overview = window._pages["dashboard"]
+    news = window._pages["news"]
+    window.resize(window.minimumSize())
+    overview.refresh_all()
+    QApplication.processEvents()
+    overview._trend_range.setCurrentIndex(1)
+    assert overview._rank_rows[0].text() == "晚报"
+    QTest.mouseClick(overview._rank_rows[0], Qt.LeftButton)
+    assert window._stack.currentWidget() is news
+    assert news._total == 3 and news._filters()["media"] == "晚报"
+    window._switch_page(0)
+    QApplication.processEvents()
+    table = overview._table
+    article = overview._model.row_at(1)
+    # 点击日期列也应打开这篇报道，而不是沿用上一次的媒体筛选。
+    cell = table.visualRect(overview._model.index(1, 0))
+    QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=cell.center())
+    assert window._stack.currentWidget() is news
+    assert news._current_row["id"] == article["id"]
+    assert news._total == 5
+
+
+def test_dashboard_first_load_and_inline_export(window, fresh_db, monkeypatch):
+    from PySide6.QtWidgets import QApplication, QFileDialog
+
+    window.resize(window.minimumSize())
+    page = window._pages["dashboard"]
+    QApplication.processEvents()
+
+    def geometry():
+        QApplication.processEvents()
+        return [w.geometry() for w in (page._header, page._chart, page._table, page._start_btn)]
+
+    initial = geometry()
+    page._on_cycle_started()
+    assert geometry() == initial and page._table.loading
+    page._table.viewport().grab()
+    fresh_db.insert_news({"url": "https://example.com/1", "title": "测试稿件",
+                          "pub_date": date.today().isoformat(), "media": "日报"})
+    page._on_manual_done(dict(new=1, complete=1, partial=0, failed=0, cancelled=False,
+                              body_deferred=0, body_failed=0))
+    assert geometry() == initial and not page._table.loading
+    page._export_btn.click()
+    assert page._from.isVisible() and page._to.isVisible()
+    assert page._from.date().daysTo(page._to.date()) == 6
+    assert geometry() == initial
+    dialogs = []
+
+    def cancel_save(*args):
+        dialogs.append(QApplication.activeModalWidget())
+        return "", ""
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", cancel_save)
+    page._save.click()
+    assert dialogs == [None] and page._from.isVisible()
+
+
+def test_report_saved_without_followup_dialog(window, fresh_db, monkeypatch, tmp_path):
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication, QFileDialog
+    from openpyxl import load_workbook
+
+    fresh_db.insert_news({"url": "https://example.com/report", "title": "当日稿件",
+                          "pub_date": date.today().isoformat(), "media": "日报"})
+    path = tmp_path / "report.xlsx"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(path), ""))
+    loop = QEventLoop()
+    messages = []
+
+    def observe(text, folder):
+        messages.append((text, folder))
+        if folder:
+            loop.quit()
+
+    window.ctx.message.connect(observe)
+    page = window._pages["dashboard"]
+    page._export_btn.click()
+    page._save.click()
+    QTimer.singleShot(5000, loop.quit)
+    loop.exec()
+    assert messages[-1] == ("已保存 report.xlsx", str(tmp_path))
+    assert window._reveal.isVisible() and QApplication.activeModalWidget() is None
+    assert not page._from.isVisible()
+    book = load_workbook(path)
+    try:
+        assert book.active["D3"].value == "当日稿件"
+    finally:
+        book.close()
+
+
+def test_settings_folder_and_interval_controls(window, monkeypatch, tmp_path):
+    from PySide6.QtCore import QPoint, QSettings, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton
+    from dcnews import config
+    from dcnews.gui.pages import settings
+
+    window.ctx.settings = QSettings(str(tmp_path / "settings.ini"), QSettings.IniFormat)
+    opened = []
+    monkeypatch.setattr(settings, "open_path", lambda path: opened.append(path) or True)
+    window.resize(window.minimumSize())
+    window._switch_page(4)
+    QApplication.processEvents()
+    page = window._pages["settings"]
+    row = next(btn for btn in page.findChildren(QPushButton)
+               if btn.accessibleName().startswith("数据库"))
+    assert row.height() >= 44
+    QTest.mouseClick(row, Qt.LeftButton, pos=QPoint(20, row.height() // 2))
+    QTest.mouseClick(row, Qt.LeftButton, pos=row.rect().center())
+    assert opened == [config.DATA_DIR, config.DATA_DIR]
+    value = page._spin.findChild(QLineEdit)
+    assert value.width() >= 55
+    page._spin.setValue(20)
+    plus = next(btn for btn in page.findChildren(QPushButton) if btn.text() == "+")
+    plus.click()
+    assert page._spin.value() == window.ctx.interval_min() == 21
+
+
 def test_chart_range_and_day_click_open_all_news_for_that_date(window, fresh_db):
     from PySide6.QtCore import QPoint, Qt
     from PySide6.QtTest import QTest

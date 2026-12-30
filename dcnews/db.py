@@ -607,6 +607,21 @@ def daily_counts(days=7) -> list:
             for r in rows if r["day"]]
 
 
+def top_media(days=7, limit=5) -> list:
+    """按发布日期统计可见稿件，与概览趋势和新闻库的媒体筛选口径一致。"""
+    today = datetime.now().date()
+    start = today - timedelta(days=days - 1)
+    rows = get_conn().execute(
+        f"""
+        SELECT media, COUNT(*) AS count FROM news
+        WHERE pub_date BETWEEN ? AND ? AND {_VISIBLE_NEWS}
+          AND NULLIF(media, '') IS NOT NULL
+        GROUP BY media ORDER BY count DESC, media LIMIT ?
+        """, (start.isoformat(), today.isoformat(), limit),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def dashboard_stats() -> dict:
     """概览页统计：总量、今日、近 7 天、覆盖媒体数。"""
     conn = get_conn()

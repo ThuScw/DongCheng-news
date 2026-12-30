@@ -21,6 +21,7 @@ class AppContext(QObject):
     """跨页面共享的运行时状态。"""
 
     interval_changed = Signal(int)
+    message = Signal(str, str)  # 短消息、可打开的文件夹（如有）
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -81,7 +82,7 @@ def install_excepthook() -> None:
             return
         detail = "".join(traceback.format_exception(exc_type, exc, tb))
         logging.getLogger("dcnews").error("未捕获异常：\n%s", detail)
-        if QApplication.instance() is not None:
+        if QApplication.instance() is not None and QApplication.activeModalWidget() is None:
             QMessageBox.critical(None, "程序错误", f"发生未处理的错误：\n{exc}")
 
     sys.excepthook = handler
@@ -115,14 +116,14 @@ def export_report(ctx, parent, filters):
     from .. import exporter
 
     if ctx.jobs.is_busy():
-        QMessageBox.information(parent, "请稍候", "已有后台任务正在进行。")
-        return
+        ctx.message.emit("请等当前任务结束后再导出。", "")
+        return False
     suggested = exporter.default_report_path(
         filters.get("date_from"), filters.get("date_to"))
     path, _ = QFileDialog.getSaveFileName(
         parent, "保存发稿统计", suggested, "Excel 工作簿 (*.xlsx)")
     if not path:
-        return
+        return False
     if not path.lower().endswith(".xlsx"):
         path += ".xlsx"
 
@@ -130,16 +131,16 @@ def export_report(ctx, parent, filters):
         if ctx.stop_jobs.is_set():
             return
         if not result:
-            QMessageBox.information(
-                parent, "没有可导出的稿件",
-                "所选范围内没有符合条件、发布日期已知且纳入周报的稿件。")
+            ctx.message.emit("没有可导出的稿件，请检查发布日期和周报范围。", "")
             return
-        QMessageBox.information(parent, "导出完成", f"已保存至\n{result}")
+        ctx.message.emit(f"已保存 {os.path.basename(result)}", os.path.dirname(result))
 
     def failed(error):
         logger.error("导出失败：\n%s", error)
         if not ctx.stop_jobs.is_set():
-            QMessageBox.warning(parent, "导出失败", error.strip().splitlines()[-1])
+            ctx.message.emit("导出失败，请检查文件是否被占用或查看运行日志。", "")
 
-    ctx.jobs.submit(exporter.export_range, **filters, out_path=path,
-                    on_done=done, on_error=failed)
+    queued = ctx.jobs.submit(exporter.export_range, **filters, out_path=path,
+                             on_done=done, on_error=failed)
+    ctx.message.emit("正在导出…" if queued else "请等当前任务结束后再导出。", "")
+    return queued

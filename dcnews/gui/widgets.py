@@ -4,8 +4,8 @@ from datetime import datetime
 from math import ceil
 
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton,
+from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen
+from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QLabel, QPushButton,
                                QSizePolicy, QToolTip, QVBoxLayout, QWidget)
 
 from . import theme
@@ -25,24 +25,20 @@ class Card(QFrame):
 class PageHeader(QWidget):
     """页面标题 + 说明 + 右侧操作区。"""
 
-    def __init__(self, title, subtitle="", eyebrow="", parent=None):
+    def __init__(self, title, subtitle="", parent=None):
         super().__init__(parent)
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(12)
         left = QVBoxLayout()
         left.setSpacing(2)
-        self.eyebrow = QLabel(eyebrow)
-        self.eyebrow.setObjectName("PageEyebrow")
-        self.eyebrow.setVisible(bool(eyebrow))
-        left.addWidget(self.eyebrow)
         t = QLabel(title)
         t.setObjectName("PageTitle")
         left.addWidget(t)
-        if subtitle:
-            s = QLabel(subtitle)
-            s.setObjectName("PageSubtitle")
-            left.addWidget(s)
+        self.subtitle = QLabel(subtitle)
+        self.subtitle.setObjectName("PageSubtitle")
+        self.subtitle.setVisible(bool(subtitle))
+        left.addWidget(self.subtitle)
         row.addLayout(left)
         row.addStretch(1)
         self.actions = QHBoxLayout()
@@ -50,6 +46,8 @@ class PageHeader(QWidget):
         row.addLayout(self.actions)
 
     def add_action(self, widget):
+        if isinstance(widget, QPushButton):
+            widget.setCursor(Qt.PointingHandCursor)
         self.actions.addWidget(widget)
         return widget
 
@@ -67,65 +65,41 @@ class Divider(QFrame):
         self.setFixedHeight(1)
 
 
-class StatsStrip(QFrame):
-    """单卡横排统计条：细竖线分隔，避免四张浮动卡片的拼贴感。
-
-    items: [(key, label, tone)]，tone 为 None 或 theme.TONE 的键。
-    """
+class StatsStrip(QWidget):
+    """紧凑数字栏，值变化时各项宽度不变。"""
 
     def __init__(self, items, parent=None):
         super().__init__(parent)
-        self.setObjectName("Card")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         row = QHBoxLayout(self)
-        row.setContentsMargins(6, 15, 6, 15)
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
         self._entries = {}
-        for index, (key, label, tone) in enumerate(items):
-            if index:
-                divider = QFrame()
-                divider.setObjectName("StatDivider")
-                divider.setFixedWidth(1)
-                row.addWidget(divider)
+        for key, label in items:
             col = QVBoxLayout()
-            col.setContentsMargins(20, 0, 20, 0)
-            col.setSpacing(3)
+            col.setSpacing(0)
             name = QLabel(label)
             name.setObjectName("StatLabel")
             col.addWidget(name)
             value = QLabel("—")
             value.setObjectName("StatValue")
+            value.setAccessibleName(label)
             col.addWidget(value)
-            hint = QLabel("")
-            hint.setObjectName("StatHint")
-            col.addWidget(hint)
             row.addLayout(col, 1)
-            self._entries[key] = (
-                value, hint,
-                theme.tone_colors(tone)[1] if tone else None)
+            self._entries[key] = value
 
-    def set_value(self, key, value, hint=""):
-        entry = self._entries.get(key)
-        if entry is None:
-            return
-        label, hint_label, tone = entry
-        text = str(value)
-        label.setText(text)
-        label.setStyleSheet(
-            f"color: {tone};" if tone and text not in ("", "—") else "")
-        hint_label.setText(hint)
+    def set_value(self, key, value):
+        self._entries[key].setText(str(value))
 
 
 class StatusPill(QFrame):
-    """小方点 + 状态文字。"""
-
     def __init__(self, text="未运行", parent=None):
         super().__init__(parent)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(8, 3, 10, 3)
-        lay.setSpacing(6)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
         self._dot = QLabel()
-        self._dot.setFixedSize(7, 7)
+        self._dot.setFixedSize(9, 9)
         lay.addWidget(self._dot)
         self._text = QLabel(text)
         lay.addWidget(self._text)
@@ -134,18 +108,10 @@ class StatusPill(QFrame):
     def set_state(self, running, text=None):
         if text is not None:
             self._text.setText(text)
-        if running:
-            bg, fg = theme.SUCCESS_SOFT, theme.SUCCESS
-            dot = theme.SUCCESS
-        else:
-            bg, fg = "#F0ECE5", theme.MUTED
-            dot = theme.MUTED_LIGHT
-        self.setStyleSheet(
-            f"StatusPill {{ background: {bg}; border-radius: 5px; }}")
-        self._dot.setStyleSheet(
-            f"background: {dot}; border-radius: 2px;")
-        self._text.setStyleSheet(
-            f"font-size: 12px; font-weight: 600; color: {fg};")
+        dot = theme.SUCCESS if running else "#98A1AE"
+        fg = theme.TEXT_SOFT
+        self._dot.setStyleSheet(f"background: {dot}; border-radius: 4px;")
+        self._text.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {fg};")
 
 
 class Badge(QLabel):
@@ -157,57 +123,32 @@ class Badge(QLabel):
 
     def set_tone(self, tone):
         bg, fg = theme.tone_colors(tone)
-        if tone == "gray":
+        if tone in ("danger", "gold"):
             self.setStyleSheet(
-                f"background: transparent; color: {fg}; "
-                f"border: 1px solid {theme.BORDER_STRONG}; border-radius: 4px; "
-                f"padding: 1px 8px; font-size: 11px;")
-            return
-        self.setStyleSheet(
-            f"background: {bg}; color: {fg}; border-radius: 4px; "
-            f"padding: 2px 8px; font-size: 11px; font-weight: 600;")
-
-
-class InfoRow(QWidget):
-    """设置页的“标签 - 值”行。"""
-
-    def __init__(self, label, value="", parent=None):
-        super().__init__(parent)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(16)
-        self._label = QLabel(label)
-        self._label.setObjectName("Muted")
-        self._label.setFixedWidth(96)
-        row.addWidget(self._label)
-        self._value = QLabel(value)
-        self._value.setWordWrap(True)
-        self._value.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self._value.setStyleSheet(f"color: {theme.TEXT_SOFT};")
-        row.addWidget(self._value, 1)
-
-    def set_value(self, value):
-        self._value.setText(value or "—")
+                f"background: {bg}; color: {fg}; border-radius: 4px; "
+                f"padding: 2px 7px; font-size: 12px; font-weight: 600;")
+        else:
+            self.setStyleSheet(f"background: transparent; color: {theme.MUTED}; font-size: 13px;")
 
 
 class EmptyState(QWidget):
-    """空状态：短金线 + 标题 + 说明 + 可选按钮。"""
+    """使用统一的空状态图标，保留可操作的提示。"""
 
-    def __init__(self, title="暂无数据", desc="", parent=None):
+    def __init__(self, title="暂无数据", desc="", parent=None, icon="search"):
         super().__init__(parent)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 24, 20, 24)
-        lay.setSpacing(8)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(6)
         lay.addStretch(1)
-        rule = QFrame()
-        rule.setFixedSize(28, 2)
-        rule.setStyleSheet(f"background: {theme.GOLD}; border: none;")
-        lay.addWidget(rule, 0, Qt.AlignHCenter)
+        glyph = QLabel()
+        glyph.setAlignment(Qt.AlignCenter)
+        glyph.setFixedSize(44, 44)
+        glyph.setStyleSheet(f"background: {theme.SURFACE_ALT}; border-radius: 14px;")
+        glyph.setPixmap(theme.icon_pixmap(icon, 24, theme.MUTED))
+        lay.addWidget(glyph, 0, Qt.AlignHCenter)
         t = QLabel(title)
         t.setAlignment(Qt.AlignCenter)
-        t.setStyleSheet(
-            f"color: {theme.TEXT}; font-family: '{theme.DISPLAY_FONT}'; "
-            f"font-size: 15px;")
+        t.setStyleSheet("font-size: 14px; font-weight: 600;")
         lay.addWidget(t)
         if desc:
             d = QLabel(desc)
@@ -216,115 +157,198 @@ class EmptyState(QWidget):
             d.setObjectName("Muted")
             lay.addWidget(d)
         self.buttons = QHBoxLayout()
-        self.buttons.setSpacing(8)
-        holder = QWidget()
-        holder.setLayout(self.buttons)
-        self.buttons.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(holder, 0, Qt.AlignHCenter)
+        self.buttons.setAlignment(Qt.AlignHCenter)
+        lay.addLayout(self.buttons)
         lay.addStretch(1)
 
     def add_button(self, text, kind="Secondary"):
         btn = QPushButton(text)
         btn.setObjectName(kind)
+        btn.setCursor(Qt.PointingHandCursor)
         self.buttons.addWidget(btn)
         return btn
 
 
+class TrendRange(QFrame):
+    """互斥选项直接暴露两个日期范围。"""
+
+    currentIndexChanged = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("Segment")
+        self.setAccessibleName("发稿量统计范围")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(3, 3, 3, 3)
+        layout.setSpacing(1)
+        self._group = QButtonGroup(self)
+        self._days = (7, 30)
+        for index, days in enumerate(self._days):
+            button = QPushButton(f"近 {days} 天")
+            button.setObjectName("Range")
+            button.setCheckable(True)
+            button.setFixedWidth(67)
+            button.setCursor(Qt.PointingHandCursor)
+            self._group.addButton(button, index)
+            layout.addWidget(button)
+        self.setCurrentIndex(0)
+        self._group.idToggled.connect(self._changed)
+
+    def _changed(self, index, checked):
+        if checked:
+            self.currentIndexChanged.emit(index)
+
+    def setCurrentIndex(self, index):
+        self._group.button(index).setChecked(True)
+
+    def currentData(self):
+        return self._days[self._group.checkedId()]
+
+
 class TrendChart(QWidget):
-    """近 N 天发稿量柱状图（自绘，无额外依赖）。"""
+    """以零为基线的每日发稿量。支持鼠标及方向键选择日期。"""
 
     day_clicked = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._data = []
-        self.setMinimumHeight(150)
+        self._active = None
+        self.setMinimumHeight(134)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("发稿趋势，左右键选择日期，回车查看当日新闻")
 
     def _plot(self):
-        return QRectF(8, 22, max(1, self.width() - 16), self.height() - 48)
+        return QRectF(33, 21, max(1, self.width() - 39), self.height() - 50)
 
-    def _day_at(self, pos):
+    def _index_at(self, pos):
         plot = self._plot()
-        if self._data and plot.left() <= pos.x() < plot.right():
-            index = int((pos.x() - plot.left()) * len(self._data) / plot.width())
-            return self._data[index]
+        if (self._data and plot.left() <= pos.x() < plot.right()
+                and plot.top() - 16 <= pos.y() <= plot.bottom() + 24):
+            return int((pos.x() - plot.left()) * len(self._data) / plot.width())
         return None
 
     def set_data(self, data):
-        """data: [{"label": "10-20", "count": 3, "full": "2026-10-20"}]"""
         self._data = data or []
+        self._active = None
+        self.setAccessibleDescription("，".join(
+            f"{d['full']} {d['count']} 条" for d in self._data))
         self.update()
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.fillRect(self.rect(), QColor("transparent"))
-        if not self._data:
-            p.setPen(QColor(theme.MUTED_LIGHT))
-            p.setFont(theme.ui_font(10))
-            p.drawText(self.rect(), Qt.AlignCenter, "暂无趋势数据")
-            return
+        font = theme.ui_font()
+        font.setPixelSize(12)
+        p.setFont(font)
         plot = self._plot()
-        left, right = plot.left(), plot.right()
-        chart_h = plot.height()
-        max_v = max(1, max(d["count"] for d in self._data))
-        base_y = plot.bottom()
-        # 一条中位虚线 + 实线基线，避免网格喧宾夺主
-        grid_pen = QPen(QColor(theme.BORDER))
-        grid_pen.setWidthF(1)
-        grid_pen.setStyle(Qt.DashLine)
-        p.setPen(grid_pen)
-        mid_y = plot.center().y()
-        p.drawLine(int(left), int(mid_y), int(right), int(mid_y))
-        p.setPen(QPen(QColor(theme.BORDER_STRONG), 1))
-        p.drawLine(int(left), int(base_y), int(right), int(base_y))
-        # 柱
+        left, base_y = plot.left(), plot.bottom()
+        peak = max((d["count"] for d in self._data), default=0)
+        # 每一档刻度取整，避免小数据量出现重复或小数刻度。
+        unit = 10 ** max(0, len(str(ceil(peak / 4))) - 1)
+        step = next(x * unit for x in (1, 2, 3, 4, 5, 6, 8, 10) if 4 * x * unit >= peak)
+        for i in range(5 if peak else 1):
+            y = round(base_y - plot.height() * i / 4)
+            p.setPen(QColor(theme.MUTED))
+            p.drawText(QRectF(0, y - 10, left - 10, 20),
+                       Qt.AlignRight | Qt.AlignVCenter, str(i * step))
+            pen = QPen(QColor(theme.BORDER), 1)
+            if i:
+                pen.setDashPattern([4, 4])
+            p.setPen(pen)
+            p.drawLine(int(left), y, int(plot.right()), y)
+        if not peak:
+            p.setPen(QColor(theme.MUTED))
+            p.drawText(plot, Qt.AlignCenter, "所选时段暂无发稿")
         n = len(self._data)
-        slot = plot.width() / n
-        bar_w = min(20.0, slot * 0.55)
-        label_font = theme.ui_font(9)
-        count_font = theme.ui_font(9)
-        count_font.setBold(True)
-        p.setFont(label_font)
-        label_width = p.fontMetrics().horizontalAdvance("00-00") + 6
-        label_step = max(1, ceil(label_width / slot))
+        slot = plot.width() / max(1, n)
+        width = min(36.0, slot * 0.56)
+        label_w = p.fontMetrics().horizontalAdvance("00/00") + 8
+        stride = max(1, ceil(label_w / slot))
         for i, d in enumerate(self._data):
-            cx = left + slot * i + slot / 2
-            bh = max(2.0, chart_h * d["count"] / max_v)
-            rect = QRectF(cx - bar_w / 2, base_y - bh, bar_w, bh)
-            color = QColor(theme.GOLD if i == n - 1 else theme.PRIMARY)
-            if d["count"] == 0:
-                color = QColor(theme.BORDER_STRONG)
-            p.setPen(Qt.NoPen)
-            p.setBrush(color)
-            p.drawRoundedRect(rect, 2, 2)
+            x = left + slot * (i + 0.5)
+            active = self._active == i
+            today = i == n - 1
+            if active:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(180, 35, 51, 16))
+                p.drawRoundedRect(QRectF(x - slot / 2 + 1, 0, slot - 2, base_y), 6, 6)
             if d["count"]:
-                p.setPen(QColor(theme.MUTED))
-                p.setFont(count_font)
+                h = max(2, plot.height() * d["count"] / (4 * step))
+                y = base_y - h
+                gradient = QLinearGradient(0, y, 0, base_y)
+                gradient.setColorAt(0, QColor(theme.PRIMARY if active or today else "#D96367"))
+                gradient.setColorAt(1, QColor("#D84B55" if active or today else "#ECA1A0"))
+                p.setPen(Qt.NoPen)
+                p.setBrush(gradient)
+                radius = min(5, h / 2, width / 3)
+                p.drawRoundedRect(QRectF(x - width / 2, y, width, h), radius, radius)
+                p.drawRect(QRectF(x - width / 2, base_y - radius, width, radius))
+                font.setBold(True)
+                p.setFont(font)
+                p.setPen(QColor(theme.PRIMARY if today or active else theme.TEXT_SOFT))
                 count = str(d["count"])
-                if p.fontMetrics().horizontalAdvance(count) + 2 <= slot:
-                    p.drawText(QRectF(cx - slot / 2, rect.top() - 18, slot, 16),
-                               Qt.AlignCenter, count)
-            if (n - 1 - i) % label_step == 0:
-                p.setPen(QColor(theme.MUTED_LIGHT))
-                p.setFont(label_font)
-                x = min(max(0, cx - label_width / 2), self.width() - label_width)
-                p.drawText(QRectF(x, base_y + 6, label_width, 18), Qt.AlignCenter, d["label"])
+                if (n <= 7 or active or today) and p.fontMetrics().horizontalAdvance(count) + 3 <= slot:
+                    p.drawText(QRectF(x - slot / 2, y - 21, slot, 18), Qt.AlignCenter, count)
+            if (n - 1 - i) % stride == 0:
+                font.setBold(today or active)
+                p.setFont(font)
+                p.setPen(QColor(theme.PRIMARY if today or active else theme.MUTED))
+                xx = min(max(0, x - label_w / 2), self.width() - label_w)
+                label = "今天" if today else d["label"].replace("-", "/")
+                p.drawText(QRectF(xx, base_y + 7, label_w, 20), Qt.AlignCenter, label)
+        p.end()
+
+    def _highlight(self, index):
+        self._active = index
+        if index is not None:
+            day = self._data[index]
+            plot = self._plot()
+            x = plot.left() + (index + 0.5) * plot.width() / len(self._data)
+            pos = self.mapToGlobal(plot.topLeft().toPoint())
+            pos.setX(pos.x() + round(x - plot.left()))
+            QToolTip.showText(pos, f"{day['full']}  ·  {day['count']} 条", self)
+        else:
+            QToolTip.hideText()
+        self.update()
 
     def mouseMoveEvent(self, event):
-        if day := self._day_at(event.position()):
-            self.setCursor(Qt.PointingHandCursor)
-            QToolTip.showText(event.globalPosition().toPoint(),
-                              f"{day['full']}：{day['count']} 条", self)
-        else:
-            self.unsetCursor()
-            QToolTip.hideText()
+        index = self._index_at(event.position())
+        self.setCursor(Qt.PointingHandCursor if index is not None else Qt.ArrowCursor)
+        if self._active != index:
+            self._highlight(index)
         super().mouseMoveEvent(event)
 
+    def leaveEvent(self, event):
+        self._highlight(None)
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event):
+        if event.reason() in (Qt.TabFocusReason, Qt.BacktabFocusReason) and self._data:
+            self._highlight(len(self._data) - 1)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self._highlight(None)
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        if self._data:
+            index = self._active if self._active is not None else len(self._data) - 1
+            if event.key() in (Qt.Key_Left, Qt.Key_Right):
+                change = 1 if event.key() == Qt.Key_Right else -1
+                self._highlight(max(0, min(index + change, len(self._data) - 1)))
+                return
+            if event.key() in (Qt.Key_Enter, Qt.Key_Return, Qt.Key_Space):
+                self.day_clicked.emit(self._data[index]["full"])
+                return
+        super().keyPressEvent(event)
+
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and (day := self._day_at(event.position())):
-            self.day_clicked.emit(day["full"])
+        index = self._index_at(event.position())
+        if event.button() == Qt.LeftButton and index is not None:
+            self.day_clicked.emit(self._data[index]["full"])
         super().mouseReleaseEvent(event)
 
 
@@ -345,7 +369,7 @@ def parse_dt(text):
 
 
 __all__ = [
-    "Badge", "Card", "Divider", "EmptyState", "InfoRow", "PageHeader",
-    "SectionTitle", "StatsStrip", "StatusPill", "TrendChart",
+    "Badge", "Card", "Divider", "EmptyState", "PageHeader",
+    "SectionTitle", "StatsStrip", "StatusPill", "TrendChart", "TrendRange",
     "format_count", "parse_dt",
 ]

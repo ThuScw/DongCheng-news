@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """表格模型与状态徽章代理。"""
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate
 
 from . import theme
@@ -151,7 +151,9 @@ class SourceTableModel(QAbstractTableModel):
                 if r.get("count") is None:
                     return "尚未体检"
                 return "—"
-        if role == PILL_ROLE and col == 6:
+        if role in (PILL_ROLE, Qt.AccessibleTextRole) and col == 6:
+            if role == Qt.AccessibleTextRole:
+                return self.data(index, PILL_ROLE)[0]
             if r.get("partial"):
                 return ("部分失败", "gold")
             if r.get("error"):
@@ -179,6 +181,8 @@ class SourceTableModel(QAbstractTableModel):
                 return "\n".join(filter(None, (r.get("error"), r.get("body_error"))))
             if col == 0:
                 return r.get("key") or ""
+            if col == 1:
+                return " · ".join(filter(None, (r.get("media"), r.get("key"))))
         if role == Qt.TextAlignmentRole:
             if col in (2, 3, 4, 5, 6):
                 return int(Qt.AlignCenter)
@@ -189,7 +193,7 @@ class SourceTableModel(QAbstractTableModel):
 
 
 class PillDelegate(QStyledItemDelegate):
-    """在单元格中绘制小方角状态标签；灰色档位用描边而非色块。"""
+    """常规结果直接显示文字，只在需要复查的异常项上绘制底色。"""
 
     def paint(self, painter: QPainter, option, index):
         pill = index.data(PILL_ROLE)
@@ -201,27 +205,25 @@ class PillDelegate(QStyledItemDelegate):
         if option.state & QStyle.State_Selected:
             painter.fillRect(option.rect, QColor(theme.PRIMARY_SOFT))
         else:
-            painter.fillRect(option.rect, QColor(theme.SURFACE))
+            hover = option.state & QStyle.State_MouseOver
+            painter.fillRect(option.rect, QColor(theme.SURFACE_ALT if hover else theme.SURFACE))
         painter.setPen(QColor(theme.ROW_LINE))
         y = option.rect.bottom()
         painter.drawLine(option.rect.left(), y, option.rect.right(), y)
         text, tone = pill
         bg, fg = theme.tone_colors(tone)
-        font = theme.ui_font(9, bold=tone != "gray")
+        warning = tone in ("danger", "gold")
+        font = theme.ui_font(bold=warning)
+        font.setPixelSize(12)
         painter.setFont(font)
         width = painter.fontMetrics().horizontalAdvance(text) + 18
         rect = QRectF(option.rect.center().x() - width / 2,
-                      option.rect.center().y() - 9, width, 18)
-        if tone == "gray":
-            painter.setPen(QPen(QColor(theme.BORDER_STRONG), 1))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5),
-                                    4, 4)
-        else:
+                      option.rect.center().y() - 11, width, 22)
+        if warning:
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(bg))
             painter.drawRoundedRect(rect, 4, 4)
-        painter.setPen(QColor(fg))
+        painter.setPen(QColor(fg if warning else theme.MUTED))
         painter.drawText(rect, Qt.AlignCenter, text)
         painter.restore()
 

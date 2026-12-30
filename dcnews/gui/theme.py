@@ -1,47 +1,49 @@
 # -*- coding: utf-8 -*-
-"""视觉主题：暖白底 + 东城红金。"""
+"""视觉主题：浅灰画布、白色内容区与东城朱红。"""
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF, QSize, Qt
 from PySide6.QtGui import (QColor, QFont, QIcon, QPainter, QPen, QPixmap)
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication
 
-BG = "#F7F4EF"
+BG = "#F5F6F8"
 SURFACE = "#FFFFFF"
-SURFACE_ALT = "#FBF9F5"
-BORDER = "#E6DED2"
-BORDER_STRONG = "#DDD2C3"
-TEXT = "#2B2622"
-TEXT_SOFT = "#5C554D"
-MUTED = "#7A7268"
-MUTED_LIGHT = "#9A9187"
-PRIMARY = "#8B1E2D"
-PRIMARY_HOVER = "#A32638"
-PRIMARY_PRESSED = "#741723"
-PRIMARY_SOFT = "#F3E4E6"
-GOLD = "#C9A35B"
-GOLD_DEEP = "#8A6520"
-GOLD_SOFT = "#F7EEDC"
-SUCCESS = "#2F7D5B"
-SUCCESS_SOFT = "#E4F2EA"
+SURFACE_ALT = "#F7F8FA"
+BORDER = "#E4E7EB"
+BORDER_STRONG = "#D6DAE0"
+TEXT = "#20252E"
+TEXT_SOFT = "#454E5D"
+MUTED = "#626C7B"
+MUTED_LIGHT = "#717B89"
+PRIMARY = "#B42333"
+PRIMARY_HOVER = "#C62B3F"
+PRIMARY_PRESSED = "#941525"
+PRIMARY_SOFT = "#FCEDEF"
+GOLD = "#CB924D"
+GOLD_DEEP = "#94601E"
+GOLD_SOFT = "#FEF3E3"
+SUCCESS = "#14745D"
+SUCCESS_SOFT = "#E6F6EF"
 WARNING = "#B7791F"
 WARNING_SOFT = "#FBF0DC"
-DANGER = "#B23A3A"
-DANGER_SOFT = "#F8E5E5"
-ROW_LINE = "#F1EBE2"
+DANGER = "#B42333"
+DANGER_SOFT = "#FDEDEE"
+ROW_LINE = "#EDF0F3"
 
 UI_FONT = "Microsoft YaHei UI"
 FALLBACK_FONTS = ["Microsoft YaHei", "Segoe UI", "PingFang SC"]
-DISPLAY_FONT = "STZhongsong"
-NUMBER_FONT = "Bahnschrift"
+DISPLAY_FONT = "Microsoft YaHei UI"
+NUMBER_FONT = "Segoe UI"
 PATH_FONT = "Cascadia Mono"
 
 # 徽章色调：tone -> (背景, 前景)
 TONE = {
     "red": (PRIMARY_SOFT, PRIMARY),
+    "blue": ("#EBF1FA", "#406694"),
     "gold": (GOLD_SOFT, GOLD_DEEP),
     "green": (SUCCESS_SOFT, SUCCESS),
-    "gray": ("#F0ECE5", MUTED),
+    "gray": ("#F0F2F5", MUTED),
     "danger": (DANGER_SOFT, DANGER),
 }
 
@@ -91,43 +93,29 @@ def _build_qss() -> str:
     }
     /* ---------- 侧边栏 ---------- */
     QFrame#Sidebar {
-        background: @SURFACE_ALT@;
+        background: @SURFACE@;
         border-right: 1px solid @BORDER@;
     }
     QLabel#BrandName {
-        font-family: "@DISPLAY_FONT@", "SimSun";
         font-size: 17px;
-        color: @TEXT@;
-    }
-    QLabel#BrandSub {
-        font-size: 10px;
-        color: @MUTED_LIGHT@;
-    }
-    QFrame#MastheadGold {
-        background: @GOLD@;
-        border: none;
-    }
-    QFrame#MastheadLine {
-        background: @BORDER_STRONG@;
-        border: none;
+        font-weight: 700;
     }
     QPushButton#NavButton {
         text-align: left;
-        padding: 9px 12px 9px 14px;
-        border: none;
-        border-left: 2px solid transparent;
+        padding: 10px 14px;
+        border-radius: 8px;
+        border: 1px solid transparent;
         background: transparent;
         color: @TEXT_SOFT@;
-        font-size: 13px;
+        font-size: 14px;
     }
     QPushButton#NavButton:hover {
-        background: #F3EDE4;
+        background: @SURFACE_ALT@;
         color: @TEXT@;
     }
     QPushButton#NavButton:checked {
-        background: transparent;
+        background: @PRIMARY_SOFT@;
         color: @PRIMARY@;
-        border-left: 2px solid @PRIMARY@;
         font-weight: 600;
     }
     QLabel#SideStatus {
@@ -148,73 +136,46 @@ def _build_qss() -> str:
     QSplitter::handle {
         background: transparent;
     }
-    QLabel#PageEyebrow {
-        color: @MUTED_LIGHT@;
-        font-size: 11px;
+    QSplitter::handle:hover {
+        background: @BORDER@;
     }
     QLabel#PageTitle {
-        font-family: "@DISPLAY_FONT@", "SimSun";
-        font-size: 25px;
+        font-size: 24px;
+        font-weight: 700;
         color: @TEXT@;
     }
-    QLabel#PageSubtitle {
-        font-size: 12px;
+    QLabel#PageSubtitle, QLabel#Muted {
+        font-size: 13px;
         color: @MUTED@;
     }
     QLabel#SectionTitle {
-        font-size: 13px;
+        font-size: 16px;
         font-weight: 600;
         color: @TEXT@;
     }
-    QLabel#Muted {
-        color: @MUTED@;
-        font-size: 12px;
-    }
     QLabel#Faint {
         color: @MUTED_LIGHT@;
-        font-size: 11px;
-    }
-    QLabel#CardLabel {
-        color: @MUTED@;
         font-size: 12px;
     }
-    QLabel#CardValue {
-        color: @TEXT@;
-        font-family: "@NUMBER_FONT@", "@UI_FONT@";
-        font-size: 30px;
-        font-weight: 700;
-    }
-    QLabel#CardHint {
-        color: @MUTED_LIGHT@;
-        font-size: 11px;
-    }
     QLabel#StatLabel {
-        color: @MUTED@;
-        font-size: 11px;
+        color: @TEXT_SOFT@;
+        font-size: 13px;
     }
     QLabel#StatValue {
         color: @TEXT@;
         font-family: "@NUMBER_FONT@", "@UI_FONT@";
-        font-size: 28px;
+        font-size: 30px;
         font-weight: 600;
-    }
-    QLabel#StatHint {
-        color: @MUTED_LIGHT@;
-        font-size: 11px;
-    }
-    QFrame#StatDivider {
-        background: @BORDER@;
-        border: none;
     }
     QFrame#Card {
         background: @SURFACE@;
         border: 1px solid @BORDER@;
-        border-radius: 8px;
+        border-radius: 9px;
     }
-    QFrame#CardFlat {
-        background: @SURFACE_ALT@;
-        border: 1px solid @BORDER@;
-        border-radius: 6px;
+    QFrame#Notice {
+        background: @SURFACE@;
+        border: 1px solid @BORDER_STRONG@;
+        border-radius: 7px;
     }
     QFrame#Divider {
         background: @BORDER@;
@@ -224,119 +185,124 @@ def _build_qss() -> str:
     /* ---------- 按钮 ---------- */
     QPushButton {
         font-size: 13px;
+        padding: 7px 13px;
+        min-height: 20px;
+        color: @TEXT_SOFT@;
+        background: @SURFACE@;
+        border: 1px solid @BORDER_STRONG@;
+        border-radius: 7px;
+    }
+    QPushButton:hover {
+        background: @SURFACE_ALT@;
+        border-color: #AEB5C0;
+        color: @TEXT@;
+    }
+    QPushButton:pressed {
+        background: #ECEFF2;
     }
     QPushButton#Primary {
         background: @PRIMARY@;
         color: #FFFFFF;
-        border: none;
-        border-radius: 6px;
-        padding: 8px 18px;
+        border-color: @PRIMARY@;
+        padding: 7px 16px;
         font-weight: 600;
     }
     QPushButton#Primary:hover {
         background: @PRIMARY_HOVER@;
+        border-color: @PRIMARY_HOVER@;
     }
     QPushButton#Primary:pressed {
         background: @PRIMARY_PRESSED@;
+        border-color: @PRIMARY_PRESSED@;
     }
-    QPushButton#Primary:disabled {
-        background: #D8C6C8;
-        color: #FFFFFF;
-    }
-    QPushButton#Secondary {
-        background: @SURFACE@;
-        color: @PRIMARY@;
-        border: 1px solid #DCC9C4;
-        border-radius: 6px;
-        padding: 8px 16px;
-        font-weight: 600;
-    }
-    QPushButton#Secondary:hover {
-        background: #FBF3F3;
-        border-color: @PRIMARY@;
-    }
-    QPushButton#Secondary:disabled {
-        color: @MUTED_LIGHT@;
-        border-color: @BORDER@;
-    }
-    QPushButton#Ghost {
+    QPushButton#Ghost, QPushButton#Link {
         background: transparent;
-        color: @TEXT_SOFT@;
-        border: none;
-        border-radius: 6px;
-        padding: 6px 10px;
+        border-color: transparent;
+        padding: 5px 9px;
     }
-    QPushButton#Ghost:hover {
-        background: #F1EBE2;
-    }
-    QPushButton#Ghost:disabled {
-        color: @MUTED_LIGHT@;
+    QPushButton#Ghost:hover, QPushButton#Link:hover {
+        background: @PRIMARY_SOFT@;
+        color: @PRIMARY@;
     }
     QPushButton#Mini {
-        background: transparent;
-        color: @TEXT_SOFT@;
-        border: 1px solid @BORDER_STRONG@;
-        border-radius: 4px;
-        padding: 3px 12px;
+        padding: 3px 10px;
         font-size: 12px;
-    }
-    QPushButton#Mini:hover {
-        border-color: @PRIMARY@;
-        color: @PRIMARY@;
-        background: @SURFACE@;
+        border-radius: 6px;
     }
     QPushButton#Link {
-        background: transparent;
         color: @PRIMARY@;
-        border: none;
-        padding: 2px 4px;
-        font-size: 12px;
+        padding: 2px 5px;
     }
-    QPushButton#Link:hover {
-        text-decoration: underline;
+    QPushButton#SettingsRow {
+        min-height: 50px;
+        background: transparent;
+        border: 1px solid transparent;
+        padding: 0;
     }
-    QPushButton#Toggle {
-        background: @SURFACE@;
-        color: @TEXT_SOFT@;
-        border: 1px solid @BORDER_STRONG@;
-        border-radius: 6px;
-        padding: 7px 14px;
-        font-size: 12px;
+    QPushButton#SettingsRow:hover, QPushButton#SettingsRow:focus {
+        background: @SURFACE_ALT@;
     }
-    QPushButton#Toggle:hover {
-        border-color: @GOLD@;
+    QPushButton#SettingsRow:focus {
+        border-color: @BORDER_STRONG@;
     }
     QPushButton#Toggle:checked {
         background: @PRIMARY_SOFT@;
         color: @PRIMARY@;
-        border-color: #DCC9C4;
+        border-color: #F0C4CA;
         font-weight: 600;
+    }
+    QPushButton:disabled, QPushButton#Ghost:disabled, QPushButton#Link:disabled {
+        color: #929AA6;
+        border-color: @BORDER@;
+        background: #F4F5F7;
+    }
+    QPushButton#Primary:disabled {
+        color: #FFFFFF;
+        border-color: #C98A91;
+        background: #C98A91;
+    }
+    QPushButton:focus, QPushButton#NavButton:focus, QPushButton#Ghost:focus,
+    QPushButton#Link:focus, QPushButton#Toggle:focus {
+        border-color: @PRIMARY@;
+    }
+    QPushButton#Primary:focus {
+        border-color: @PRIMARY_PRESSED@;
+    }
+    QFrame#Segment {
+        background: #F1F3F6;
+        border-radius: 7px;
+    }
+    QPushButton#Range {
+        font-size: 12px;
+        padding: 2px 9px;
+        background: transparent;
+        border: 1px solid transparent;
+        border-radius: 5px;
+    }
+    QPushButton#Range:hover {
+        color: @PRIMARY@;
+    }
+    QPushButton#Range:checked {
+        font-weight: 600;
+        color: @PRIMARY@;
+        background: white;
+        border-color: @BORDER@;
+    }
+    QPushButton#Range:focus {
+        border-color: @PRIMARY@;
     }
     /* ---------- 输入 ---------- */
     QLineEdit, QComboBox, QAbstractSpinBox {
         background: @SURFACE@;
         border: 1px solid @BORDER_STRONG@;
         border-radius: 6px;
-        padding: 6px 10px;
+        padding: 7px 10px;
         min-height: 20px;
         selection-background-color: @PRIMARY@;
         selection-color: #FFFFFF;
     }
-    QLineEdit#PathValue {
-        background: transparent;
-        border: none;
-        padding: 0;
-        min-height: 18px;
-        color: @TEXT_SOFT@;
-        font-family: "@PATH_FONT@", "Consolas", monospace;
-        font-size: 12px;
-    }
-    QLineEdit#PathValue:focus {
-        border: none;
-        color: @TEXT@;
-    }
     QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus {
-        border-color: @GOLD@;
+        border-color: @PRIMARY@;
     }
     QAbstractSpinBox > QLineEdit, QAbstractSpinBox > QLineEdit:focus {
         background: transparent;
@@ -344,6 +310,15 @@ def _build_qss() -> str:
         border-radius: 0;
         padding: 0;
         min-height: 0;
+    }
+    QComboBox::drop-down, QDateEdit::drop-down {
+        border: none;
+        width: 24px;
+    }
+    QComboBox::down-arrow, QDateEdit::down-arrow {
+        image: url("@ASSET_DIR@/chevron.svg");
+        width: 14px;
+        height: 14px;
     }
     QComboBox QAbstractItemView {
         background: @SURFACE@;
@@ -364,6 +339,10 @@ def _build_qss() -> str:
         selection-color: @TEXT@;
         outline: none;
     }
+    QFrame#Card QTableView {
+        border: none;
+        border-radius: 0;
+    }
     QHeaderView {
         background: @SURFACE_ALT@;
         border: none;
@@ -372,14 +351,17 @@ def _build_qss() -> str:
         background: transparent;
         color: @MUTED@;
         border: none;
-        border-bottom: 1px solid @BORDER_STRONG@;
-        padding: 8px 10px;
-        font-size: 11px;
+        border-bottom: 1px solid @BORDER@;
+        padding: 8px 12px;
+        font-size: 12px;
         font-weight: 600;
     }
     QTableView::item {
         border-bottom: 1px solid @ROW_LINE@;
         padding: 0 10px;
+    }
+    QTableView::item:hover {
+        background: @SURFACE_ALT@;
     }
     QTableView::item:selected {
         background: @PRIMARY_SOFT@;
@@ -396,12 +378,12 @@ def _build_qss() -> str:
         margin: 2px;
     }
     QScrollBar::handle:vertical {
-        background: #D8CDBE;
+        background: #CBD0D8;
         border-radius: 5px;
         min-height: 30px;
     }
     QScrollBar::handle:vertical:hover {
-        background: @GOLD@;
+        background: #AAB3BD;
     }
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
         height: 0;
@@ -415,7 +397,7 @@ def _build_qss() -> str:
         margin: 2px;
     }
     QScrollBar::handle:horizontal {
-        background: #D8CDBE;
+        background: #CBD0D8;
         border-radius: 5px;
         min-width: 30px;
     }
@@ -456,8 +438,8 @@ def _build_qss() -> str:
         color: @TEXT_SOFT@;
     }
     QPlainTextEdit#LogView {
-        background: #2A2521;
-        color: #E8E1D6;
+        background: #202631;
+        color: #ECF0F6;
         border: none;
         border-radius: 6px;
         padding: 10px;
@@ -466,7 +448,7 @@ def _build_qss() -> str:
         selection-background-color: @PRIMARY@;
     }
     QProgressBar {
-        background: #EFE8DE;
+        background: #E8EBEF;
         border: none;
         border-radius: 4px;
         max-height: 8px;
@@ -475,26 +457,6 @@ def _build_qss() -> str:
     QProgressBar::chunk {
         background: @PRIMARY@;
         border-radius: 4px;
-    }
-    QLabel[tone="red"] {
-        color: @PRIMARY@;
-        background: @PRIMARY_SOFT@;
-    }
-    QLabel[tone="gold"] {
-        color: @GOLD_DEEP@;
-        background: @GOLD_SOFT@;
-    }
-    QLabel[tone="green"] {
-        color: @SUCCESS@;
-        background: @SUCCESS_SOFT@;
-    }
-    QLabel[tone="gray"] {
-        color: @MUTED@;
-        background: #F0ECE5;
-    }
-    QLabel[tone="danger"] {
-        color: @DANGER@;
-        background: @DANGER_SOFT@;
     }
     """
     replacements = {
@@ -509,7 +471,7 @@ def _build_qss() -> str:
         "@DANGER_SOFT@": DANGER_SOFT, "@DANGER@": DANGER,
         "@ROW_LINE@": ROW_LINE, "@UI_FONT@": UI_FONT,
         "@DISPLAY_FONT@": DISPLAY_FONT, "@NUMBER_FONT@": NUMBER_FONT,
-        "@PATH_FONT@": PATH_FONT,
+        "@PATH_FONT@": PATH_FONT, "@ASSET_DIR@": ASSET_DIR.as_posix(),
     }
     for key, value in replacements.items():
         qss = qss.replace(key, value)
@@ -581,59 +543,68 @@ def make_app_icon(size: int = 256) -> QIcon:
     return icon
 
 
+# 图标共用 24 × 24 坐标，使用圆头描边，在高分屏上按设备像素比绘制。
+_PATHS = {
+    "dashboard": "M4 3h5q1 0 1 1v5q0 1-1 1H4q-1 0-1-1V4q0-1 1-1Z "
+                 "M15 3h5q1 0 1 1v5q0 1-1 1h-5q-1 0-1-1V4q0-1 1-1Z "
+                 "M4 14h5q1 0 1 1v5q0 1-1 1H4q-1 0-1-1v-5q0-1 1-1Z "
+                 "M15 14h5q1 0 1 1v5q0 1-1 1h-5q-1 0-1-1v-5q0-1 1-1Z",
+    "news": "M3 17V4h14v14a2 2 0 0 0 4 0V8h-4M3 17q0 3 3 3h13M7 8h6M7 12h6M7 16h3",
+    "sources": "M3 6a9 3 0 1 0 18 0a9 3 0 1 0-18 0V18a9 3 0 0 0 18 0V6M3 12a9 3 0 0 0 18 0",
+    "logs": "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z "
+            "M7 9l3 3-3 3m6 0h4",
+    "settings": "M10 3l.5-1h3l1 2.3 2 .9 2.4-.9 2 2-1 2.4.9 2.1 1.2.4v3l-2 .9-.9 2.2.8 2-2 2-2.2-1-2 .7-.5 1H10l-.8-2-2-.9-2 .9-2-2 1-2-.9-2L2 13.5v-3l2-.8 1-2-1-2 2-2 2 .9 2-.9Z "
+                "M15.5 12a3.5 3.5 0 1 0-7 0a3.5 3.5 0 1 0 7 0",
+    "search": "M18 10.5a7.5 7.5 0 1 1-15 0a7.5 7.5 0 1 1 15 0ZM16 16l5 5",
+    "download": "M12 3v12m-5-5 5 5 5-5M3 15v4q0 1 1 1h16q1 0 1-1v-4",
+    "filter": "M3 5h18L14 13v6l-4 2v-8Z",
+    "external": "M13 4h7v7M20 4l-10 10M10 5H5q-2 0-2 2v12q0 2 2 2h12q2 0 2-2v-5",
+    "check": "M4 12l5 5L20 6",
+    "reset": "M4 4v6h6M4 10a8.4 8.4 0 1 1 1 7",
+    "copy": "M9 9h12v12H9zM15 5V3H3v12h2",
+    "sparkles": "M10 5q1 7 8 8-7 1-8 8-1-7-8-8 7-1 8-8ZM19 2v6M16 5h6",
+    "left": "M15 6l-6 6 6 6",
+    "right": "M9 6l6 6-6 6",
+    "pulse": "M2 12h5l3-9 4 18 3-9h5",
+    "folder": "M3 7V5q0-1 1-1h6l2 3h8q1 0 1 1v11q0 1-1 1H4q-1 0-1-1V7ZM3 10h18",
+    "refresh": "M3 10a9 9 0 0 1 15-4l3 3m0-6v6h-6M21 14a9 9 0 0 1-15 4l-3-3m0 6v-6h6",
+    "play": "M6 4q0-1.6 1.5-.7L20 11q1.5 1 0 2L7.5 20.7Q6 21.6 6 20Z",
+    "stop": "M5 5h14v14H5Z",
+    "history": "M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v5l3 2",
+    "calendar": "M4 5h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V6q0-1 1-1ZM3 10h18M8 3v4m8-4v4M8 15h2m4 0h2",
+    "trend": "M3 18l7-7 4 4 7-9m-6 0h6v6",
+    "list": "M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11",
+    "globe": "M22 12a10 10 0 1 0-20 0a10 10 0 1 0 20 0ZM2 12h20M12 2q-8 10 0 20 8-10 0-20Z",
+    "alert": "M21 12a9 9 0 1 0-18 0a9 9 0 1 0 18 0M12 7v6m0 3v.2",
+    "clock": "M21 12a9 9 0 1 0-18 0a9 9 0 1 0 18 0M12 6v6l4 2",
+    "arrow": "M3 12h17M14 6l6 6-6 6",
+}
+
+
+def icon_pixmap(name: str, size: int, color: str) -> QPixmap:
+    fill = color if name in ("play", "stop") else "none"
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+           f'<path fill="{fill}" stroke="{color}" stroke-width="1.8" stroke-linecap="round" '
+           f'stroke-linejoin="round" d="{_PATHS[name]}"/></svg>')
+    pixmap = QPixmap(size * 2, size * 2)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    QSvgRenderer(svg.encode()).render(painter)
+    painter.end()
+    pixmap.setDevicePixelRatio(2)
+    return pixmap
+
+
 def make_nav_icon(name: str, size: int = 20,
                   color: str = MUTED, active: str = PRIMARY) -> QIcon:
-    """绘制导航图标，提供未选中/选中两种状态。"""
     icon = QIcon()
-    icon.addPixmap(_draw_nav(name, size, color), QIcon.Normal, QIcon.Off)
-    icon.addPixmap(_draw_nav(name, size, active), QIcon.Normal, QIcon.On)
-    icon.addPixmap(_draw_nav(name, size, active), QIcon.Active, QIcon.On)
+    icon.addPixmap(icon_pixmap(name, size, color), QIcon.Normal, QIcon.Off)
+    icon.addPixmap(icon_pixmap(name, size, active), QIcon.Normal, QIcon.On)
     return icon
 
 
-def _draw_nav(name: str, size: int, color: str) -> QPixmap:
-    scale = 2
-    pm = QPixmap(size * scale, size * scale)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.scale(scale, scale)
-    pen = QPen(QColor(color))
-    pen.setWidthF(1.6)
-    pen.setCapStyle(Qt.RoundCap)
-    pen.setJoinStyle(Qt.RoundJoin)
-    p.setPen(pen)
-    p.setBrush(Qt.NoBrush)
-    s = size
-    if name == "dashboard":
-        for x in (2.5, 10.5):
-            for y in (2.5, 10.5):
-                p.drawRoundedRect(QRectF(x, y, 7, 7), 1.6, 1.6)
-    elif name == "news":
-        p.drawRoundedRect(QRectF(3, 2, s - 6, s - 4), 2, 2)
-        p.drawLine(6, 7, s - 6, 7)
-        p.drawLine(6, 10.5, s - 6, 10.5)
-        p.drawLine(6, 14, s - 8, 14)
-    elif name == "sources":
-        for y in (4, 10, 16):
-            p.drawEllipse(QRectF(2.5, y - 1.5, 3, 3))
-            p.drawLine(8, y, s - 3, y)
-    elif name == "logs":
-        p.drawRoundedRect(QRectF(2.5, 3, s - 5, s - 6), 2, 2)
-        p.drawLine(6, 7.5, 9, 10)
-        p.drawLine(9, 10, 6, 12.5)
-        p.drawLine(11, 12.5, 14.5, 12.5)
-    elif name == "settings":
-        p.drawEllipse(QRectF(7, 7, 6, 6))
-        import math
-        for i in range(8):
-            angle = math.radians(i * 45)
-            x1 = s / 2 + math.cos(angle) * 6.2
-            y1 = s / 2 + math.sin(angle) * 6.2
-            x2 = s / 2 + math.cos(angle) * 8.2
-            y2 = s / 2 + math.sin(angle) * 8.2
-            p.drawLine(QRectF(x1, y1, 0, 0).topLeft(),
-                       QRectF(x2, y2, 0, 0).topLeft())
-    pm.setDevicePixelRatio(scale)
-    p.end()
-    return pm
+def set_button_icon(button, name, size=16):
+    color = {"Primary": "#FFFFFF", "Link": PRIMARY}.get(button.objectName(), TEXT_SOFT)
+    button.setIcon(QIcon(icon_pixmap(name, size, color)))
+    button.setIconSize(QSize(size, size))
+    button.setCursor(Qt.PointingHandCursor)

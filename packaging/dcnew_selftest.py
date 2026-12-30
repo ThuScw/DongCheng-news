@@ -89,10 +89,14 @@ def _excel_step():
 
 def _qt_step():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWidgets import QApplication
     from dcnews.gui import theme
     app = QApplication.instance() or QApplication([])
     from dcnews.gui.main_window import MainWindow  # noqa: F401
+    theme.apply_theme(app)
+    if theme.logo_mark(40).isNull() or not QSvgRenderer(str(theme.ASSET_DIR / "chevron.svg")).isValid():
+        raise RuntimeError("缺少界面标志或下拉箭头资源")
     icon = theme.make_app_icon()
     if icon.isNull():
         raise RuntimeError("应用图标为空")

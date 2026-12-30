@@ -10,6 +10,8 @@ assets_dir = os.path.join(SPECPATH, "assets")
 datas = [
     (os.path.join(project_root, "dcnews", "gui", "assets", "logo_mark.png"),
      os.path.join("dcnews", "gui", "assets")),
+    (os.path.join(project_root, "dcnews", "gui", "assets", "chevron.svg"),
+     os.path.join("dcnews", "gui", "assets")),
 ]
 # browserforge 通过 apify 数据包读取指纹 JSON/ZIP，必须显式带上
 datas += collect_data_files("apify_fingerprint_datapoints")
